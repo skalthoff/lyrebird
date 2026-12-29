@@ -10,6 +10,7 @@ let package = Package(
         .target(
             name: "LyrebirdCore",
             dependencies: ["LyrebirdFFI"],
+            exclude: ["README.md"],
             // UniFFI's generated code isn't written for Swift 6 mode.
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [

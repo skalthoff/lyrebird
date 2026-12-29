@@ -59,19 +59,44 @@ struct LyrebirdApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var model: AppModel?
-    private var spaceBar: Any?
+    private var keys: Any?
 
     func applicationDidFinishLaunching(_: Notification) {
-        // A menu shortcut without a modifier would take the space bar away
-        // from text fields.
-        spaceBar = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let bare = event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
-            guard event.keyCode == 49, bare, let model = self?.model, model.phase == .ready,
-                  !(NSApp.keyWindow?.firstResponder is NSText)
-            else { return event }
-            if !event.isARepeat { model.player.toggle() }
-            return nil
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.take(event) == true ? nil : event
         }
+    }
+
+    /// Keys that a menu shortcut can't share with text fields and buttons.
+    private func take(_ event: NSEvent) -> Bool {
+        let held = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let focus = event.window?.firstResponder
+        switch event.keyCode {
+        case 123, 124: // The left and right arrows.
+            // With Command they are Previous and Next, and the menu would get
+            // them first. In a text field they move the cursor.
+            guard held == .command, let text = focus as? NSText else { return false }
+            text.keyDown(with: event)
+            return true
+        case 49: // The space bar.
+            guard held.isEmpty, let model, model.phase == .ready, !(focus is NSText), !presses(focus),
+                  event.window?.identifier?.rawValue.contains("Settings") != true
+            else { return false }
+            if !event.isARepeat { model.player.toggle() }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Buttons and switches only have the keyboard when the listener has
+    /// turned that on, and then the space bar is how they are pressed.
+    private func presses(_ focus: NSResponder?) -> Bool {
+        NSApp.isFullKeyboardAccessEnabled && !(focus is NSWindow) && !(focus is NSTableView)
+    }
+
+    func applicationDidBecomeActive(_: Notification) {
+        model?.becameActive()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool {
@@ -147,7 +172,8 @@ struct AppCommands: Commands {
 extension Panel {
     fileprivate var key: Character {
         switch self {
-        case .queue: "q"
+        // Not Q: with Option, that quits every app on the Mac.
+        case .queue: "u"
         case .lyrics: "l"
         case .signal: "i"
         }

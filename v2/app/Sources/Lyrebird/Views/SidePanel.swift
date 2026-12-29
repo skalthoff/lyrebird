@@ -25,32 +25,47 @@ struct SidePanel: View {
 /// The real queue, in the order it will play.
 struct QueuePanel: View {
     @Environment(PlayerModel.self) private var player
-    @State private var selection: Set<UInt64> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Places in the queue, not entries: a row that isn't loaded has no entry.
+    @State private var selection: Set<Int> = []
+    @State private var more = 0
+
+    /// A queue can hold the whole library, and a List may build every row it
+    /// is given.
+    private var shown: Range<Int> {
+        let (count, current) = (player.queue.count, player.queueIndex ?? 0)
+        return max(0, min(current, count) - 50 - more)..<min(count, current + 500 + more)
+    }
 
     var body: some View {
+        let shown = shown
         if player.queue.count == 0 {
             ContentUnavailableView("The queue is empty", systemImage: "list.bullet", description: Text("Play an album, or add songs from their menu."))
         } else {
             ScrollViewReader { scroll in
                 List(selection: $selection) {
-                    ForEach(0..<player.queue.count, id: \.self) { index in
-                        QueueLine(row: player.queue[index], index: index, current: player.queueIndex)
-                            .id(index)
+                    if shown.lowerBound > 0 { showMore("Show Earlier Songs") }
+                    ForEach(shown, id: \.self) { index in
+                        QueueLine(rows: player.queue, index: index, current: player.queueIndex)
                             .listRowSeparator(.hidden)
-                            .tag(player.queue[index]?.entry ?? 0)
                     }
-                    .onMove(perform: move)
+                    .onMove { from, to in
+                        move(IndexSet(from.map { $0 + shown.lowerBound }), to + shown.lowerBound)
+                    }
+                    if shown.upperBound < player.queue.count { showMore("Show More Songs") }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .onDeleteCommand { remove(selection) }
-                .contextMenu(forSelectionType: UInt64.self) { entries in
-                    Button("Remove") { remove(entries) }
-                } primaryAction: { entries in
-                    if let entry = entries.first { player.core.jump(entry: entry) }
+                .contextMenu(forSelectionType: Int.self) { places in
+                    Button("Remove") { remove(places) }
+                } primaryAction: { places in
+                    withEntries(places) { if let entry = $0.first { player.core.jump(entry: entry) } }
                 }
                 .onAppear { show(player.queueIndex, scroll) }
-                .onChange(of: player.queueIndex) { withAnimation(Motion.change) { show(player.queueIndex, scroll) } }
+                .onChange(of: player.queueIndex) {
+                    withAnimation(reduceMotion ? nil : Motion.change) { show(player.queueIndex, scroll) }
+                }
             }
             HStack {
                 Text(Format.count(UInt64(player.queue.count), "song", "songs"))
@@ -70,27 +85,48 @@ struct QueuePanel: View {
         if let index { scroll.scrollTo(index, anchor: .center) }
     }
 
-    private func remove(_ entries: Set<UInt64>) {
-        player.core.removeFromQueue(entries: Array(entries))
+    private func showMore(_ title: String) -> some View {
+        Button(title) { more += 500 }
+            .buttonStyle(.plain)
+            .font(.figtree(.small, .medium))
+            .foregroundStyle(Palette.primary)
+            .listRowSeparator(.hidden)
+            .selectionDisabled()
+    }
+
+    private func remove(_ places: Set<Int>) {
+        withEntries(places) { player.core.removeFromQueue(entries: $0) }
         selection = []
     }
 
     private func move(_ from: IndexSet, _ to: Int) {
-        let before = to < player.queue.count ? player.queue[to]?.entry : nil
-        for index in from {
-            if let entry = player.queue[index]?.entry, entry != before {
-                player.core.moveInQueue(entry: entry, before: before)
+        // Nil is the end of the queue.
+        withEntries(to < player.queue.count ? [to] : []) { target in
+            withEntries(Set(from)) { moved in
+                for entry in moved where entry != target.first {
+                    player.core.moveInQueue(entry: entry, before: target.first)
+                }
             }
+        }
+    }
+
+    private func withEntries(_ places: Set<Int>, _ act: @escaping ([UInt64]) -> Void) {
+        Task {
+            guard let rows = try? await player.queue.items(at: IndexSet(places)) else { return }
+            act(rows.map(\.entry))
         }
     }
 }
 
 private struct QueueLine: View {
-    let row: QueueRow?
+    let rows: Windowed<QueueRow>
     let index: Int
     let current: Int?
 
     var body: some View {
+        // Looked up here and not by the list, so that a row that is only made
+        // and never drawn reads nothing.
+        let row = rows[index]
         let isCurrent = index == current
         HStack(spacing: 10) {
             Artwork(id: row?.track?.pictureId, tag: row?.track?.imageTag, side: 36)
@@ -106,7 +142,7 @@ private struct QueueLine: View {
                 Image(systemName: "hand.point.up.left").foregroundStyle(Palette.ink3).help("You added this")
             }
         }
-        .opacity(current.map { index < $0 } == true ? 0.45 : 1)
+        .opacity(current.map { index < $0 } == true ? 0.7 : 1)
         .accessibilityElement(children: .combine)
     }
 }
@@ -114,31 +150,56 @@ private struct QueueLine: View {
 /// Follows the song when the lyrics are timed. Click a line to go there.
 struct LyricsPanel: View {
     let size: TypeSize
+    @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
-    @State private var lines: [LyricLine]?
-    @State private var loadedFor: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var found: (track: String, lines: Result<[LyricLine], Error>)?
     @State private var line: Int?
+    @State private var attempt = 0
+
+    private struct Key: Hashable {
+        let track: String?
+        /// They come from the server, so a failure is worth another try when
+        /// the connection returns.
+        let offline: Bool
+        let attempt: Int
+    }
 
     var body: some View {
+        let track = player.track
         Group {
-            if player.track?.hasLyrics != true {
+            if track?.hasLyrics != true {
                 ContentUnavailableView("No lyrics", systemImage: "quote.bubble")
-            } else if let lines, loadedFor == player.track?.id {
-                if lines.isEmpty {
+            } else if let found, found.track == track?.id {
+                switch found.lines {
+                case let .success(lines) where lines.isEmpty:
                     ContentUnavailableView("No lyrics", systemImage: "quote.bubble")
-                } else {
+                case let .success(lines):
                     text(lines)
+                case let .failure(error):
+                    ContentUnavailableView {
+                        Label("The lyrics didn’t load", systemImage: "quote.bubble")
+                    } description: {
+                        Text(error.localizedDescription)
+                    } actions: {
+                        Button("Try Again") { attempt += 1 }
+                    }
                 }
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: player.track?.id) {
-            guard let track = player.track, track.hasLyrics else { return }
-            let new = try? await player.core.lyrics(track: track.id)
+        .task(id: Key(track: track?.id, offline: app.isOffline, attempt: attempt)) {
+            guard let track, track.hasLyrics else { return }
+            if let found, found.track == track.id, case .success = found.lines { return }
+            let new: Result<[LyricLine], Error>
+            do {
+                new = try await .success(player.core.lyrics(track: track.id) ?? [])
+            } catch {
+                new = .failure(error)
+            }
             guard !Task.isCancelled else { return }
-            lines = new ?? []
-            loadedFor = track.id
+            found = (track.id, new)
             line = nil
         }
     }
@@ -165,13 +226,15 @@ struct LyricsPanel: View {
             .background {
                 if timed {
                     TimelineView(.animation(minimumInterval: 0.1, paused: player.status != .playing)) { _ in
+                        let _ = player.version
                         let now = Self.line(at: player.positionMs(), delay: delay, in: lines)
                         Color.clear.onChange(of: now, initial: true) { line = now }
                     }
                 }
             }
             .onChange(of: line) {
-                if let line { withAnimation(Motion.artwork) { scroll.scrollTo(line, anchor: .center) } }
+                guard let line else { return }
+                withAnimation(reduceMotion ? nil : Motion.artwork) { scroll.scrollTo(line, anchor: .center) }
             }
         }
     }

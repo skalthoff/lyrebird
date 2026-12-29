@@ -241,6 +241,8 @@ pub struct Album {
     pub image_tag: Option<String>,
     pub blurhash: Option<String>,
     pub favorite: bool,
+    /// Of all its tracks together.
+    pub play_count: u32,
 }
 
 impl From<model::Album> for Album {
@@ -254,6 +256,7 @@ impl From<model::Album> for Album {
             image_tag: a.image_tag,
             blurhash: a.blurhash,
             favorite: a.user.favorite,
+            play_count: a.user.play_count,
         }
     }
 }

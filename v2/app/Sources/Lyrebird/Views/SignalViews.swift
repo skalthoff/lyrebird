@@ -36,12 +36,13 @@ extension Verdict {
 /// What the ear is getting, in the player bar. The dot is the verdict and the
 /// numbers are the file's own.
 struct SignalBadge: View {
+    let action: () -> Void
     @Environment(PlayerModel.self) private var player
     @Environment(Navigation.self) private var navigation
 
     var body: some View {
         if let signal = player.signal {
-            Button { navigation.toggle(.signal) } label: {
+            Button(action: action) {
                 HStack(spacing: 7) {
                     Circle().fill(signal.verdict.color).frame(width: 7, height: 7)
                     Text(Format.quality(bits: signal.sourceBits, rate: signal.sourceRate))
@@ -107,11 +108,18 @@ struct SignalPanel: View {
             isExact: signal.sourceBits != nil
         )]
         let settings = player.settings
-        if settings.eqEnabled, !settings.eq.isEmpty {
-            steps.append(Step(title: "Equalizer", detail: Format.count(UInt64(settings.eq.count), "band", "bands"), isExact: false))
-        }
-        if settings.loudness != .off {
-            steps.append(Step(title: "Loudness", detail: settings.loudness == .album ? "Matched by album" : "Matched by track", isExact: false))
+        // A flat band or a song without a measured loudness is switched on
+        // and still changes nothing.
+        if signal.verdict != .bitExact, signal.verdict != .bitExactToDevice {
+            if settings.eqEnabled, !settings.eq.isEmpty {
+                steps.append(Step(title: "Equalizer", detail: Format.count(UInt64(settings.eq.count), "band", "bands"), isExact: false))
+            }
+            if settings.loudness != .off {
+                steps.append(Step(title: "Loudness", detail: settings.loudness == .album ? "Matched by album" : "Matched by track", isExact: false))
+            }
+            if settings.volume < 1 {
+                steps.append(Step(title: "Volume in Lyrebird", detail: settings.volume.formatted(.percent.precision(.fractionLength(0))), isExact: false))
+            }
         }
         if signal.resampled {
             let (from, to) = (Format.kilohertz(signal.sourceRate), Format.kilohertz(signal.output.sampleRate))

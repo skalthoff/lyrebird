@@ -13,6 +13,8 @@ final class AppModel {
     private(set) var phase = Phase.opening
     private(set) var userName = ""
     private(set) var sync = SyncState.checking
+    /// On its own, because `sync` changes with every page of an import.
+    private(set) var isOffline = false
     /// Goes up when lists have to be read again.
     private(set) var libraryVersion = 0
     /// Goes up when the output devices change.
@@ -26,11 +28,14 @@ final class AppModel {
 
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var bump: Task<Void, Never>?
+    @ObservationIgnored private var lastBump: ContinuousClock.Instant?
+    @ObservationIgnored private var lastLook: ContinuousClock.Instant?
 
     init() throws {
         let relay = EventRelay()
         core = try MusicCore(config: .thisMac(), listener: relay)
         player = PlayerModel(core: core)
+        player.onFailure = { [weak self] in self?.notice = $0.localizedDescription }
         listener = Task { [weak self] in
             for await event in relay.events {
                 self?.handle(event)
@@ -59,8 +64,17 @@ final class AppModel {
         // Forget the token first: the server may be out of reach.
         Keychain.clear()
         phase = .signedOut
+        navigation.reset()
         player.stop()
         try? await core.signOut()
+    }
+
+    /// Picks up what changed while the Mac slept or the app was hidden, in
+    /// case the server's own message about it was missed.
+    func becameActive() {
+        guard phase == .ready, lastLook.map({ $0.duration(to: .now) > .seconds(60) }) ?? true else { return }
+        lastLook = .now
+        core.refresh()
     }
 
     private func open(_ account: Account) async {
@@ -68,7 +82,8 @@ final class AppModel {
             try await core.open(account: account)
             userName = account.userName
             phase = .ready
-            sync = core.syncState()
+            lastLook = .now
+            syncChanged()
             player.start()
         } catch {
             notice = error.localizedDescription
@@ -84,24 +99,32 @@ final class AppModel {
         case .devices:
             devicesVersion += 1
             player.refreshSignal()
-        case .sync:
-            sync = core.syncState()
-            if case .signedOut = sync, phase == .ready {
-                notice = "Your sign-in has ended. Sign in again."
-                Keychain.clear()
-                phase = .signedOut
-            }
-        case let .failed(reason): notice = reason
+        case .sync: syncChanged()
+        case let .failed(reason): notice = reason.sentence
         }
     }
 
-    /// An import reports every page. Reading lists again for each would keep
-    /// the disk busy for nothing.
+    private func syncChanged() {
+        sync = core.syncState()
+        let offline = if case .offline = sync { true } else { false }
+        if isOffline != offline { isOffline = offline }
+        if case .signedOut = sync, phase == .ready {
+            notice = "Your sign-in has ended. Sign in again."
+            Task { await signOut() }
+        }
+    }
+
+    /// A single change shows at once. An import reports every page, and reading
+    /// lists again for each would keep the disk busy for nothing.
     private func listsChanged() {
         guard bump == nil else { return }
         bump = Task {
-            try? await Task.sleep(for: .milliseconds(libraryVersion == 0 ? 0 : 600))
+            if let lastBump {
+                let wait = Duration.milliseconds(600) - lastBump.duration(to: .now)
+                if wait > .zero { try? await Task.sleep(for: wait) }
+            }
             bump = nil
+            lastBump = .now
             libraryVersion += 1
             player.refresh()
         }
@@ -118,8 +141,12 @@ final class AppModel {
         }
     }
 
-    func play(_ source: Source, start: Int = 0, shuffle: Bool? = nil) {
-        attempt { [core] in try await core.play(source: source, start: UInt32(start), shuffle: shuffle) }
+    /// `track` is what the listener saw at `start`, in case the list has
+    /// changed since it was drawn.
+    func play(_ source: Source, start: Int = 0, track: String? = nil, shuffle: Bool? = nil) {
+        attempt { [core] in
+            try await core.play(source: source, start: UInt32(start), track: track, shuffle: shuffle)
+        }
     }
 
     func enqueue(_ source: Source, next: Bool) {
@@ -128,6 +155,26 @@ final class AppModel {
 
     func setFavorite(_ id: String, _ favorite: Bool) {
         attempt { [core] in try await core.setFavorite(id: id, favorite: favorite) }
+    }
+}
+
+// The core's messages are written for people. The generated type would show
+// the name of its case instead.
+nonisolated extension LyrebirdError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .SignedOut: "Your sign-in has ended. Sign in again."
+        case .BadCredentials: "The user name or password is wrong."
+        case let .Unreachable(reason), let .Failed(reason): reason.sentence
+        }
+    }
+}
+
+extension String {
+    /// "it broke" becomes "It broke."
+    nonisolated var sentence: String {
+        let first = prefix(1).uppercased() + dropFirst()
+        return first.hasSuffix(".") || first.isEmpty ? first : first + "."
     }
 }
 

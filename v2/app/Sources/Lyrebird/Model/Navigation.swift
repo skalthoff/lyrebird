@@ -1,3 +1,4 @@
+import Foundation
 import LyrebirdCore
 import Observation
 
@@ -74,7 +75,21 @@ final class Navigation {
     }
     var path: [Page] = []
     var panel: Panel?
-    var search = ""
+    /// Results take the place's place, so anything on top of it has to go.
+    var search = "" {
+        didSet {
+            guard isSearching else { return }
+            path = []
+            showsNowPlaying = false
+        }
+    }
+
+    /// Spaces alone find nothing.
+    var isSearching: Bool {
+        !search.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// The search field has the keyboard.
     var searching = false
     var showsNowPlaying = false
 
@@ -98,6 +113,12 @@ final class Navigation {
         searching = false
         showsNowPlaying = false
         self.place = place
+    }
+
+    /// For the next one to sign in.
+    func reset() {
+        go(to: .home)
+        panel = nil
     }
 
     func back() {

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import LyrebirdCore
 import SwiftUI
 
@@ -56,7 +57,8 @@ struct TrackTable: NSViewRepresentable {
     var sort: Binding<(LibrarySort, Bool)>?
     let playing: String?
     let isPlaying: Bool
-    let onPlay: (Int) -> Void
+    /// The row, and the track that was drawn there.
+    let onPlay: (Int, String?) -> Void
 
     @Environment(AppModel.self) private var app
     @Environment(Navigation.self) private var navigation
@@ -68,9 +70,7 @@ struct TrackTable: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let table = Table()
         table.coordinator = context.coordinator
-        table.delegate = context.coordinator
-        table.dataSource = context.coordinator
-        table.doubleAction = #selector(Coordinator.play)
+        table.doubleAction = #selector(Coordinator.doubleClick)
         table.target = context.coordinator
         table.rowHeight = 32
         table.style = .fullWidth
@@ -90,6 +90,13 @@ struct TrackTable: NSViewRepresentable {
             }
             table.addTableColumn(column)
         }
+        // Before the coordinator listens, so that this isn't taken for a click
+        // on a header.
+        if let (order, descending) = sort?.wrappedValue, let column = columns.first(where: { $0.sort == order }) {
+            table.sortDescriptors = [NSSortDescriptor(key: column.rawValue, ascending: !descending)]
+        }
+        table.delegate = context.coordinator
+        table.dataSource = context.coordinator
         table.menu = NSMenu()
         table.menu?.delegate = context.coordinator
         table.setAccessibilityLabel("Songs")
@@ -98,6 +105,9 @@ struct TrackTable: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
+        // In a narrow window the last columns are past the edge.
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.automaticallyAdjustsContentInsets = true
         context.coordinator.watch(rows)
@@ -118,7 +128,7 @@ struct TrackTable: NSViewRepresentable {
 
         override func keyDown(with event: NSEvent) {
             if event.keyCode == 36 || event.keyCode == 76 {
-                coordinator?.play()
+                coordinator?.play(selectedRow)
             } else {
                 super.keyDown(with: event)
             }
@@ -197,62 +207,70 @@ struct TrackTable: NSViewRepresentable {
 
         // Actions
 
-        @objc func play() {
-            guard let table else { return }
-            let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
-            if row >= 0 { parent.onPlay(row) }
+        /// Column headers send this too, without a row.
+        @objc func doubleClick() {
+            play(table?.clickedRow ?? -1)
         }
 
-        private var chosen: [Track] {
-            guard let table else { return [] }
-            let clicked = table.clickedRow
-            let rows = clicked >= 0 && !table.selectedRowIndexes.contains(clicked) ? [clicked] : table.selectedRowIndexes
-            return rows.compactMap { parent.rows[$0]?.track }
+        func play(_ row: Int) {
+            if row >= 0 { parent.onPlay(row, parent.rows[row]?.id) }
         }
 
         func menuNeedsUpdate(_ menu: NSMenu) {
             menu.removeAllItems()
-            let tracks = chosen
-            guard let first = tracks.first else { return }
-            let (app, navigation) = (parent.app, parent.navigation)
-            let ids = tracks.map(\.id)
-            menu.addItem(Item("Play Next") { app.enqueue(.tracks(ids: ids), next: true) })
-            menu.addItem(Item("Add to Queue") { app.enqueue(.tracks(ids: ids), next: false) })
-            if tracks.count == 1 {
-                menu.addItem(Item("Start a Mix") { app.play(.mix(id: first.id)) })
+            guard let table else { return }
+            let clicked = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+            guard clicked >= 0, let first = parent.rows[clicked]?.track else { return }
+            let chosen = table.selectedRowIndexes.contains(clicked) ? table.selectedRowIndexes : [clicked]
+            let (app, navigation, rows) = (parent.app, parent.navigation, parent.rows)
+            // Read when an item is picked, because most of a long selection
+            // isn't in memory.
+            func onChosen(_ act: @escaping ([String]) async throws -> Void) -> () -> Void {
+                { app.attempt { try await act(rows.items(at: chosen).map(\.id)) } }
+            }
+            menu.addItem(item("Play Next", run: onChosen { app.enqueue(.tracks(ids: $0), next: true) }))
+            menu.addItem(item("Add to Queue", run: onChosen { app.enqueue(.tracks(ids: $0), next: false) }))
+            if chosen.count == 1 {
+                menu.addItem(item("Start a Mix") { app.play(.mix(id: first.id)) })
                 menu.addItem(.separator())
                 if let album = first.albumId {
-                    menu.addItem(Item("Go to Album") { navigation.open(.album(id: album, title: first.album)) })
+                    menu.addItem(item("Go to Album") { navigation.open(.album(id: album, title: first.album)) })
                 }
                 for artist in first.artists where artist.id != nil {
-                    menu.addItem(Item("Go to \(artist.name)") { navigation.open(artist) })
+                    menu.addItem(item("Go to \(artist.name)") { navigation.open(artist) })
                 }
             }
+            // Each one is a message to the server.
+            guard chosen.count <= 1000 else { return }
             menu.addItem(.separator())
             let add = !first.favorite
-            menu.addItem(Item(add ? "Add to Favourites" : "Remove from Favourites") {
-                for id in ids { app.setFavorite(id, add) }
-            })
+            menu.addItem(item(add ? "Add to Favourites" : "Remove from Favourites", run: onChosen { ids in
+                for id in ids { try await app.core.setFavorite(id: id, favorite: add) }
+            }))
         }
     }
 
-    private final class Item: NSMenuItem {
+    /// What a menu item does. Not a subclass of NSMenuItem, whose initializers
+    /// aren't on the main actor, so ones that are can't override them.
+    private final class Action: NSObject {
         private let run: () -> Void
 
-        init(_ title: String, run: @escaping () -> Void) {
+        init(_ run: @escaping () -> Void) {
             self.run = run
-            super.init(title: title, action: #selector(act), keyEquivalent: "")
-            target = self
         }
 
-        @available(*, unavailable)
-        required init(coder _: NSCoder) {
-            fatalError("not used")
-        }
-
-        @objc private func act() {
+        @objc func act() {
             run()
         }
+    }
+
+    private static func item(_ title: String, run: @escaping () -> Void) -> NSMenuItem {
+        let action = Action(run)
+        let item = NSMenuItem(title: title, action: #selector(Action.act), keyEquivalent: "")
+        item.target = action
+        // An item doesn't keep its target alive.
+        item.representedObject = action
+        return item
     }
 
     private final class Cell: NSTableCellView {

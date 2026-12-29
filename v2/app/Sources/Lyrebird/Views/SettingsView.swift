@@ -27,6 +27,9 @@ private struct SoundSettingsView: View {
                 Picker("Output", selection: bind(\.deviceId) { $0.with(deviceId: $1) }) {
                     Text("Automatic").tag(String?.none)
                     ForEach(devices, id: \.id) { Text($0.name).tag(String?.some($0.id)) }
+                    if let id = settings.deviceId, !devices.contains(where: { $0.id == id }) {
+                        Text("Not connected").tag(String?.some(id))
+                    }
                 }
                 if let chosen = devices.first(where: { $0.id == (settings.deviceId ?? player.signal?.device?.id) }) {
                     LabeledContent("It accepts") {
@@ -121,6 +124,8 @@ private struct EqualizerView: View {
             }
             .chartXScale(domain: 20...20000, type: .log)
             .chartYScale(domain: -12...12)
+            // Two bands together can go past the scale.
+            .chartPlotStyle { $0.clipped() }
             .chartXAxis {
                 AxisMarks(values: [20.0, 100, 1000, 10000, 20000]) { mark in
                     AxisGridLine()
@@ -239,7 +244,7 @@ private struct LibrarySettingsView: View {
         case .upToDate: "Up to date"
         case .checking: "Checking for changes"
         case let .importing(done, total): "Reading \(done.formatted()) of \(total.formatted())"
-        case let .offline(reason): "Offline: \(reason)"
+        case let .offline(reason): "Offline. \(reason.sentence)"
         case .signedOut: "Signed out"
         }
     }

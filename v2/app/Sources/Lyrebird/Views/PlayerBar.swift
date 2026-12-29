@@ -16,7 +16,7 @@ struct PlayerBar: View {
             }
             .frame(minWidth: 260, idealWidth: 420, maxWidth: 520)
             HStack(spacing: 14) {
-                SignalBadge()
+                SignalBadge { navigation.toggle(.signal) }
                 ForEach(Panel.allCases.filter { $0 != .signal }) { panel in
                     Button(panel.title, systemImage: panel.icon) { navigation.toggle(panel) }
                         .foregroundStyle(navigation.panel == panel ? Palette.primary : Palette.ink2)
@@ -110,6 +110,7 @@ struct Scrubber: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 0.25, paused: player.status != .playing)) { _ in
+            let _ = player.version
             let position = player.positionMs()
             let length = max(player.durationMs, 1)
             let share = dragging ?? min(1, Double(position) / Double(length))

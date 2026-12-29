@@ -29,6 +29,8 @@ ignore = [
     # bincode / paste — bumping uniffi belongs in a focused PR.
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, transitive via uniffi_bindgen 0.28" },
     { id = "RUSTSEC-2025-0141", reason = "bincode v1 unmaintained, transitive via uniffi_macros 0.28" },
+    # v2 only, and only while building: it isn't in the app.
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained, transitive via askama in uniffi_bindgen 0.33" },
 ]
 
 [bans]

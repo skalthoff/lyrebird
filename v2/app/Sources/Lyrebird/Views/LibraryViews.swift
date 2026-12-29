@@ -26,7 +26,7 @@ struct HomeView: View {
                         Text("Played most").font(.figtree(.heading, .bold)).padding(.horizontal, 12)
                         ForEach(Array(songs.enumerated()), id: \.element.id) { index, track in
                             TrackRow(track: track, isCurrent: player.track?.id == track.id) {
-                                app.play(.tracks(ids: songs.map(\.id)), start: index, shuffle: false)
+                                app.play(.tracks(ids: songs.map(\.id)), start: index, track: track.id, shuffle: false)
                             }
                         }
                     }
@@ -57,7 +57,7 @@ struct HomeView: View {
         async let most = app.core.tracks(query: .init(sort: .playCount, descending: true, filter: everything), offset: 0, limit: 10)
         // One at a time, so one that fails doesn't empty the page.
         if let new = try? await new { added = new }
-        if let recent = try? await recent { played = recent }
+        if let recent = try? await recent { played = recent.filter { $0.playCount > 0 } }
         if let most = try? await most { songs = most.filter { $0.playCount > 0 } }
         loaded = true
     }
@@ -89,7 +89,8 @@ struct SongList: View {
 
     @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
-    @State private var rows: Windowed<TrackTable.Row>?
+    /// The list on screen, which stays there until the next one is read.
+    @State private var shown: (query: LibraryQuery, rows: Windowed<TrackTable.Row>)?
 
     private struct Key: Hashable {
         let query: LibraryQuery
@@ -100,31 +101,30 @@ struct SongList: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 14) {
                 Text(title).font(.figtree(.display, .display)).lineLimit(1)
-                Text((rows?.count ?? 0).formatted()).font(.figtree(.lead, .medium)).foregroundStyle(Palette.ink3)
+                Text((shown?.rows.count ?? 0).formatted()).font(.figtree(.lead, .medium)).foregroundStyle(Palette.ink3)
                 Spacer()
                 PlayButtons(source: .library(query: query))
             }
             .padding(.horizontal, 24)
             .padding(.top, 20)
-            if let rows {
+            if let shown {
                 TrackTable(
-                    rows: rows,
+                    rows: shown.rows,
                     columns: [.title, .artist, .album, .year, .plays, .quality, .time],
                     sort: $sort,
                     playing: player.track?.id,
                     isPlaying: player.isPlaying
-                ) { app.play(.library(query: query), start: $0, shuffle: false) }
+                ) { app.play(.library(query: shown.query), start: $0, track: $1, shuffle: false) }
             } else {
                 Spacer()
             }
         }
         .task(id: Key(query: query, version: app.libraryVersion)) { await load() }
-        .onChange(of: query) { rows = nil }
     }
 
     private func load() async {
         let (core, query) = (app.core, query)
-        let list = rows ?? Windowed(
+        let list = shown.flatMap { $0.query == query ? $0.rows : nil } ?? Windowed(
             pageSize: 200,
             count: { Int(try await core.count(kind: .track, filter: query.filter)) },
             fetch: { offset, limit in
@@ -133,15 +133,14 @@ struct SongList: View {
             }
         )
         await list.reload()
-        if !Task.isCancelled { rows = list }
+        if !Task.isCancelled { shown = (query, list) }
     }
 }
 
 struct ArtistsView: View {
     @Environment(AppModel.self) private var app
     @Environment(Navigation.self) private var navigation
-    @State private var artists: Windowed<Artist>?
-    @State private var letters: [LetterStart] = []
+    @State private var shown: (favorites: Bool, artists: Windowed<Artist>, letters: [LetterStart])?
     @State private var favorites = false
     @State private var position = ScrollPosition()
 
@@ -149,15 +148,16 @@ struct ArtistsView: View {
     private static let header: CGFloat = 76
 
     var body: some View {
+        let letters = shown?.letters ?? []
         ScrollView {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
                 Text("Artists").font(.figtree(.display, .display))
-                Text((artists?.count ?? 0).formatted()).font(.figtree(.lead, .medium)).foregroundStyle(Palette.ink3)
+                Text((shown?.artists.count ?? 0).formatted()).font(.figtree(.lead, .medium)).foregroundStyle(Palette.ink3)
                 Spacer()
             }
             .frame(height: Self.header)
             .padding(.horizontal, 24)
-            if let artists {
+            if let artists = shown?.artists {
                 LazyVStack(spacing: 0) {
                     ForEach(0..<artists.count, id: \.self) { index in
                         row(artists[index]).frame(height: Self.rowHeight)
@@ -168,6 +168,8 @@ struct ArtistsView: View {
             }
         }
         .scrollPosition($position)
+        // The letters take its place.
+        .scrollIndicators(letters.isEmpty ? .automatic : .never)
         .overlay(alignment: .trailing) {
             if !letters.isEmpty {
                 LetterRail(letters: letters) { position.scrollTo(y: Self.header + CGFloat($0) * Self.rowHeight) }
@@ -175,7 +177,7 @@ struct ArtistsView: View {
         }
         .toolbar { Toggle("Favourites", systemImage: "heart", isOn: $favorites) }
         .task(id: "\(favorites) \(app.libraryVersion)") { await load() }
-        .onChange(of: favorites) { artists = nil }
+        .onChange(of: favorites) { position.scrollTo(edge: .top) }
     }
 
     @ViewBuilder private func row(_ artist: Artist?) -> some View {
@@ -205,16 +207,15 @@ struct ArtistsView: View {
     }
 
     private func load() async {
-        let core = app.core
+        let (core, favorites) = (app.core, favorites)
         let query = LibraryQuery(sort: .name, descending: false, filter: LibraryFilter(favorites: favorites))
-        let list = artists ?? Windowed(
+        let list = shown.flatMap { $0.favorites == favorites ? $0.artists : nil } ?? Windowed(
             count: { Int(try await core.count(kind: .artist, filter: query.filter)) },
             fetch: { try await core.artists(query: query, offset: UInt64($0), limit: UInt32($1)) }
         )
         await list.reload()
-        guard !Task.isCancelled else { return }
-        artists = list
-        letters = (try? await core.sections(kind: .artist, filter: query.filter)) ?? []
+        let letters = (try? await core.sections(kind: .artist, filter: query.filter)) ?? []
+        if !Task.isCancelled { shown = (favorites, list, letters) }
     }
 }
 
@@ -230,29 +231,27 @@ struct ArtistView: View {
         ScrollView {
             if let page {
                 VStack(alignment: .leading, spacing: 32) {
-                    HStack(alignment: .bottom, spacing: 28) {
-                        Artwork(id: page.artist.id, tag: page.artist.imageTag, blurhash: page.artist.blurhash, side: 200, round: true) { tint = $0 }
-                        VStack(alignment: .leading, spacing: 10) {
-                            Breadcrumbs()
-                            Text(page.artist.name)
-                                .font(.figtree(.hero, .display))
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.5)
-                            PlayButtons(source: .artist(id: id)) {
-                                Button("Mix", systemImage: "wand.and.sparkles") { app.play(.mix(id: id)) }
-                                    .buttonStyle(.glass)
-                                FavoriteButton(id: id, isOn: page.artist.favorite).font(.system(size: 18))
-                            }
+                    PageHeader {
+                        Artwork(id: page.artist.id, tag: page.artist.imageTag, blurhash: page.artist.blurhash, side: $0 ? 120 : 200, round: true) { tint = $0 }
+                    } words: {
+                        Breadcrumbs()
+                        Text(page.artist.name)
+                            .font(.figtree(.hero, .display))
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.5)
+                        PlayButtons(source: .artist(id: id)) {
+                            Button("Mix", systemImage: "wand.and.sparkles") { app.play(.mix(id: id)) }
+                                .buttonStyle(.glass)
+                            FavoriteButton(id: id, isOn: page.artist.favorite).font(.system(size: 18))
                         }
                     }
-                    .padding(.horizontal, 32)
-                    .padding(.top, 28)
-                    if page.mostPlayed.contains(where: { $0.playCount > 0 }) {
+                    let most = page.mostPlayed.filter { $0.playCount > 0 }
+                    if !most.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("You play these most").font(.figtree(.heading, .bold)).padding(.horizontal, 12)
-                            ForEach(Array(page.mostPlayed.prefix(5).enumerated()), id: \.element.id) { index, track in
+                            ForEach(Array(most.prefix(5).enumerated()), id: \.element.id) { index, track in
                                 TrackRow(track: track, isCurrent: player.track?.id == track.id) {
-                                    app.play(.tracks(ids: page.mostPlayed.map(\.id)), start: index, shuffle: false)
+                                    app.play(.tracks(ids: most.map(\.id)), start: index, track: track.id, shuffle: false)
                                 }
                             }
                         }
@@ -340,7 +339,17 @@ struct PlaylistView: View {
     @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
     @State private var rows: Windowed<TrackTable.Row>?
+    @State private var songs = Songs()
     @State private var length: UInt64 = 0
+
+    /// A playlist is short enough to hold, and its order is its own.
+    private final class Songs {
+        var all: [TrackTable.Row] = []
+
+        func page(_ offset: Int, _ limit: Int) -> [TrackTable.Row] {
+            Array(all.dropFirst(offset).prefix(limit))
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -360,7 +369,7 @@ struct PlaylistView: View {
             .padding(.top, 20)
             if let rows {
                 TrackTable(rows: rows, playing: player.track?.id, isPlaying: player.isPlaying) {
-                    app.play(.playlist(id: id), start: $0, shuffle: false)
+                    app.play(.playlist(id: id), start: $0, track: $1, shuffle: false)
                 }
             } else {
                 Spacer()
@@ -370,17 +379,17 @@ struct PlaylistView: View {
     }
 
     private func load() async {
-        // A playlist is short enough to hold, and its order is its own.
-        guard let entries = try? await app.core.playlistTracks(id: id) else { return }
+        guard let entries = try? await app.core.playlistTracks(id: id), !Task.isCancelled else { return }
         length = entries.reduce(0) { $0 + $1.track.durationMs }
-        let all = entries.map { TrackTable.Row(id: $0.track.id, track: $0.track) }
-        let list = Windowed<TrackTable.Row>(
+        songs.all = entries.map { TrackTable.Row(id: $0.track.id, track: $0.track) }
+        // The same list every time, so the table keeps its place.
+        let list = rows ?? Windowed(
             pageSize: 200,
-            count: { all.count },
-            fetch: { offset, limit in Array(all.dropFirst(offset).prefix(limit)) }
+            count: { [songs] in await songs.all.count },
+            fetch: { [songs] offset, limit in await songs.page(offset, limit) }
         )
         await list.reload()
-        if !Task.isCancelled { rows = list }
+        rows = list
     }
 }
 
@@ -429,7 +438,7 @@ struct SearchView: View {
                         }
                         .padding(.horizontal, 32)
                     }
-                    .scrollIndicators(.never)
+                    .scrollIndicators(.hidden)
                 }
             }
             if !found.albums.isEmpty { Shelf(title: "Albums", albums: found.albums) }
@@ -451,7 +460,7 @@ struct SearchView: View {
                     Text("Songs").font(.figtree(.heading, .bold)).padding(.horizontal, 12)
                     ForEach(Array(found.tracks.enumerated()), id: \.element.id) { index, track in
                         TrackRow(track: track, isCurrent: player.track?.id == track.id) {
-                            app.play(.tracks(ids: found.tracks.map(\.id)), start: index, shuffle: false)
+                            app.play(.tracks(ids: found.tracks.map(\.id)), start: index, track: track.id, shuffle: false)
                         }
                     }
                 }

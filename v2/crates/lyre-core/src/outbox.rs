@@ -8,6 +8,7 @@ use std::time::Duration;
 use lyre_library::Library;
 use lyre_model::ItemId;
 use lyre_server::{Client, ListenReport, ServerError};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -19,6 +20,17 @@ pub enum Pending {
 
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 
+/// Favourites the server confirmed while a sync pass is under way. What the
+/// pass fetched before that still says otherwise.
+#[derive(Clone, Default)]
+pub struct Confirmed(Arc<Mutex<HashMap<ItemId, bool>>>);
+
+impl Confirmed {
+    pub fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
 /// Queues a change and wakes the sender.
 pub fn push(library: &Library, wake: &Notify, change: &Pending) -> lyre_library::Result<()> {
     let payload = serde_json::to_value(change).unwrap_or_default();
@@ -29,10 +41,10 @@ pub fn push(library: &Library, wake: &Notify, change: &Pending) -> lyre_library:
 
 /// Sends in order until cancelled. Sleeps without a timer while there is
 /// nothing to send.
-pub async fn run(library: Arc<Library>, client: Client, wake: Arc<Notify>) {
+pub async fn run(library: Arc<Library>, client: Client, wake: Arc<Notify>, confirmed: Confirmed) {
     let mut wait = Duration::from_secs(2);
     loop {
-        match drain(&library, &client).await {
+        match drain(&library, &client, &confirmed).await {
             Drained::Empty => {
                 wait = Duration::from_secs(2);
                 wake.notified().await;
@@ -56,7 +68,7 @@ pub enum Drained {
     SignedOut,
 }
 
-pub async fn drain(library: &Arc<Library>, client: &Client) -> Drained {
+pub async fn drain(library: &Arc<Library>, client: &Client, confirmed: &Confirmed) -> Drained {
     loop {
         let next = read(library, |l| l.outbox(1)).await;
         let Some(item) = next.and_then(|items| items.into_iter().next()) else {
@@ -65,7 +77,11 @@ pub async fn drain(library: &Arc<Library>, client: &Client) -> Drained {
         let seq = item.seq;
         let sent = match serde_json::from_value::<Pending>(item.payload) {
             Ok(Pending::Favorite { item, favorite }) => {
-                client.set_favorite(item, favorite).await.map(drop)
+                let sent = client.set_favorite(item, favorite).await;
+                if sent.is_ok() {
+                    confirmed.0.lock().insert(item, favorite);
+                }
+                sent.map(drop)
             }
             Ok(Pending::Listen(listen)) => client.report_listen(&listen).await,
             Err(error) => {
@@ -80,6 +96,11 @@ pub async fn drain(library: &Arc<Library>, client: &Client) -> Drained {
                 read(library, move |l| l.outbox_failed(seq)).await;
                 return Drained::Offline;
             }
+            // A hotspot or a proxy can answer too, and says no to everything.
+            Err(_) if !client.is_there().await => {
+                read(library, move |l| l.outbox_failed(seq)).await;
+                return Drained::Offline;
+            }
             // Refused for good: the item is gone, or it was already recorded.
             Err(error) => tracing::info!(%error, "the server refused a queued change"),
         }
@@ -90,16 +111,22 @@ pub async fn drain(library: &Arc<Library>, client: &Client) -> Drained {
     }
 }
 
-/// Favourites set here that the server hasn't confirmed. Whatever a sync
-/// fetched for these items is older than the listener's choice.
-pub fn favorites(library: &Library) -> lyre_library::Result<HashMap<ItemId, bool>> {
-    let mut unsent = HashMap::new();
-    for item in library.outbox(u32::MAX)? {
+/// Favourites set here that the server hasn't confirmed, or only just.
+/// Whatever a sync fetched for these items is older than the listener's
+/// choice.
+pub fn favorites(
+    library: &Library,
+    confirmed: &Confirmed,
+) -> lyre_library::Result<HashMap<ItemId, bool>> {
+    let unsent = library.outbox(u32::MAX)?;
+    // Read second: an entry is confirmed first and leaves the outbox then.
+    let mut chosen = confirmed.0.lock().clone();
+    for item in unsent {
         if let Ok(Pending::Favorite { item, favorite }) = serde_json::from_value(item.payload) {
-            unsent.insert(item, favorite);
+            chosen.insert(item, favorite);
         }
     }
-    Ok(unsent)
+    Ok(chosen)
 }
 
 /// Runs a library call off the async threads. None after logging an error.

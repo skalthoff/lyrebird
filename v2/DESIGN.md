@@ -23,10 +23,15 @@ Found by reading v1's code; none of it was measured on a Mac.
 
 ## Decisions
 
-**One engine, one timeline.** A worker thread decodes, converts and processes,
-then fills a lock-free ring. The device callback only copies. The next track is
-decoded into the same stream, so a gapless join is just the next frame.
-Position counts frames the device has taken.
+**One engine, one timeline.** A worker thread places tracks on a timeline that
+counts frames, converts and processes them, then fills a lock-free ring. The
+device callback only copies. The next track is decoded into the same stream, so
+a gapless join is just the next frame. Position counts frames the device has
+taken. Each track has its own decoding thread, so a stalled download holds up
+only its own track.
+
+**Our own resampler.** It is one polyphase filter, small enough to read, and it
+can start on any frame. That is what makes a seek land on the exact sample.
 
 **Rust below, SwiftUI above.** Everything down to the device callback is Rust,
 because that part can then be tested sample by sample on Linux with a simulated
@@ -34,10 +39,23 @@ device. Swift does windows, media keys and the Keychain. The two meet in one
 narrow, asynchronous interface that is never called from the audio thread.
 
 **Only original files.** There is no bitrate setting. A file the engine can't
-decode fails visibly.
+decode fails visibly, and the next one plays. After a few failures in a row
+playback stops. When the connection is what failed, it stays on the track, ready
+to go on.
 
 **The library is local.** Every list, count and search is a query on a local
 database that mirrors the whole catalogue. The network only keeps it fresh.
+Jellyfin records plays on tracks and never on albums, so an album's plays are
+counted from its tracks.
+
+**Nothing the listener does is lost.** Favourites and listens go to an outbox on
+disk first, and leave it only once the server itself has confirmed them. A
+hotspot's sign-in page doesn't count as an answer. A damaged database is
+replaced, and its outbox is kept.
+
+**Don't believe a list that would empty the library.** The server offers no list
+of deletions, so v2 compares ids once a day. If that would remove most of the
+library, it waits for the server to say the same thing twice.
 
 **Say what is true about the signal.** The player shows whether the samples were
 changed and what the last link does to them. "Bit-exact" means unchanged up to

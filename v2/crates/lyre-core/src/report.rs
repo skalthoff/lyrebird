@@ -42,11 +42,16 @@ pub struct Report {
 
 impl Report {
     pub fn now(listen: ListenId, moment: Moment) -> Self {
-        let at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let at = unix_now();
         Self { listen, moment, at }
     }
+}
+
+/// In milliseconds.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 struct Listen {
@@ -90,7 +95,7 @@ pub async fn run(
     client: Client,
     library: Arc<Library>,
     wake_outbox: Arc<Notify>,
-    position: impl Fn() -> Duration,
+    position: impl Fn() -> Option<Duration>,
 ) {
     let mut current: Option<Listen> = None;
     let mut next = Instant::now() + EVERY;
@@ -104,7 +109,7 @@ pub async fn run(
             () = tokio::time::sleep_until(next), if ticking => {
                 next = Instant::now() + EVERY;
                 if let Some(listen) = &mut current {
-                    listen.position = position();
+                    listen.position = position().unwrap_or(listen.position);
                     progress(&client, listen).await;
                 }
                 continue;
@@ -116,6 +121,10 @@ pub async fn run(
             at,
         }) = report
         else {
+            if let Some(last) = current {
+                let now = unix_now();
+                finish(&client, &library, &wake_outbox, last, now).await;
+            }
             return;
         };
         if let Moment::Started { track, position } = moment {
@@ -198,13 +207,17 @@ async fn finish(
     if listen.listened.is_zero() {
         return;
     }
+    let stopped_at = at.max(listen.started_at);
+    // The device's clock runs a little differently, and servers refuse a
+    // listen that is longer than the time it took.
+    let elapsed = (stopped_at - listen.started_at).unsigned_abs();
     let pending = Pending::Listen(ListenReport {
         track: listen.track,
         play_session: listen.session,
         started_at: listen.started_at,
-        stopped_at: at.max(listen.started_at),
+        stopped_at,
         position_ms: millis(listen.position),
-        listened_ms: millis(listen.listened),
+        listened_ms: millis(listen.listened).min(elapsed),
     });
     let wake = wake.clone();
     outbox::read(library, move |l| outbox::push(l, &wake, &pending)).await;

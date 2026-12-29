@@ -12,15 +12,17 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use lyre_library::{Batch, Changed, Kind, Library};
-use lyre_model::{ItemId, UserData};
-use lyre_server::{Client, ItemPage, Page, ServerError, SocketEvent};
+use lyre_model::{ItemId, Playlist, UserData};
+use lyre_server::{AudioCache, Client, ItemPage, Page, ServerError, SocketEvent};
 use tokio::sync::mpsc;
 
-use crate::outbox::{self, read};
+use crate::outbox::{self, Confirmed, read};
 
 const PAGE: u32 = 1000;
 /// Requests in flight during an import.
 const AT_ONCE: usize = 3;
+/// How often a list that changes while it is read is read again.
+const TRIES: u32 = 3;
 /// Asked for again on every pass, to cover clock steps and saves that were
 /// under way.
 const OVERLAP: i64 = 120;
@@ -32,6 +34,16 @@ const LONGEST_WAIT: Duration = Duration::from_secs(300);
 const CHECKPOINT: &str = "sync.checkpoint";
 const IMPORTED_AT: &str = "sync.imported_at";
 const RECONCILED_AT: &str = "sync.reconciled_at";
+
+/// How many rows the listing had that wasn't believed.
+fn refused_key(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Track => "sync.refused.tracks",
+        Kind::Album => "sync.refused.albums",
+        Kind::Artist => "sync.refused.artists",
+        Kind::Playlist => "sync.refused.playlists",
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncPhase {
@@ -70,6 +82,8 @@ type Result<T> = std::result::Result<T, SyncError>;
 pub struct Sync<F> {
     pub client: Client,
     pub library: Arc<Library>,
+    pub cache: Arc<AudioCache>,
+    pub confirmed: Confirmed,
     pub notify: F,
 }
 
@@ -143,8 +157,10 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
     /// the rest.
     async fn take(&self, wake: Wake) -> bool {
         match wake {
-            Wake::Refresh | Wake::Socket(SocketEvent::Connected) => true,
-            Wake::Socket(SocketEvent::Disconnected) => false,
+            // After a disconnect, because the sign-in may be what ended.
+            Wake::Refresh | Wake::Socket(SocketEvent::Connected | SocketEvent::Disconnected) => {
+                true
+            }
             Wake::Socket(SocketEvent::LibraryChanged {
                 added,
                 updated,
@@ -170,6 +186,13 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
     }
 
     pub async fn pass(&self) -> Result<()> {
+        self.confirmed.clear();
+        let done = self.catch_up().await;
+        self.confirmed.clear();
+        done
+    }
+
+    async fn catch_up(&self) -> Result<()> {
         let now = self.client.server_time().await?;
         let since = self.number(CHECKPOINT).await?;
         let imported = self.number(IMPORTED_AT).await?;
@@ -183,14 +206,23 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
                 self.store(IMPORTED_AT, now).await?;
             }
         }
+        // What follows keeps its own books, so if it fails, none of this has
+        // to be done again.
+        self.store(CHECKPOINT, now).await?;
         self.playlists().await?;
         let reconciled = self.number(RECONCILED_AT).await?;
         if reconciled.is_none_or(|at| now - at >= DAY) {
-            self.reconcile().await?;
-            self.store(RECONCILED_AT, now).await?;
+            match self.reconcile().await {
+                Ok(()) => self.store(RECONCILED_AT, now).await?,
+                // While the server scans its files, its lists don't hold still
+                // for long enough. The next pass tries again.
+                Err(SyncError::Server(ServerError::Malformed(what))) => {
+                    tracing::info!(what, "what was deleted stays for now");
+                }
+                Err(error) => return Err(error),
+            }
         }
-        // Last, so a pass that failed halfway is done again from the start.
-        self.store(CHECKPOINT, now).await
+        Ok(())
     }
 
     async fn import(&self) -> Result<()> {
@@ -238,9 +270,11 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
         .await
     }
 
+    /// Rows that come or go meanwhile move others across a page's border, so
+    /// the list is read again if its length changed.
     async fn every_page<T, Fut>(
         &self,
-        total: u32,
+        mut total: u32,
         fetch: impl Fn(Page) -> Fut,
         batch: fn(Vec<T>) -> Batch,
         step: &mut impl FnMut(u32),
@@ -248,20 +282,29 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
     where
         Fut: Future<Output = lyre_server::Result<ItemPage<T>>>,
     {
-        let starts = (0..total.div_ceil(PAGE)).map(|n| n * PAGE);
-        let mut pages = stream::iter(starts)
-            .map(|start| {
-                fetch(Page {
-                    start,
-                    limit: PAGE,
-                    changed_since: None,
+        for attempt in 0..TRIES {
+            let starts = (0..total.div_ceil(PAGE)).map(|n| n * PAGE);
+            let mut pages = stream::iter(starts)
+                .map(|start| {
+                    fetch(Page {
+                        start,
+                        limit: PAGE,
+                        changed_since: None,
+                    })
                 })
-            })
-            .buffered(AT_ONCE);
-        while let Some(page) = pages.try_next().await? {
-            let returned = page.returned;
-            self.apply(batch(page.items)).await?;
-            step(returned);
+                .buffered(AT_ONCE);
+            let mut latest = total;
+            while let Some(page) = pages.try_next().await? {
+                latest = page.total;
+                self.apply(batch(page.items)).await?;
+                if attempt == 0 {
+                    step(page.returned);
+                }
+            }
+            if latest == total {
+                break;
+            }
+            total = latest;
         }
         Ok(())
     }
@@ -287,6 +330,8 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
         Fut: Future<Output = lyre_server::Result<ItemPage<T>>>,
     {
         let mut start = 0;
+        let mut total = 0;
+        let mut tries_left = TRIES;
         loop {
             let page = fetch(Page {
                 start,
@@ -294,17 +339,23 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
                 changed_since: Some(since),
             })
             .await?;
+            let shrank = page.total < total;
+            total = page.total;
             start += page.returned;
-            let last = page.returned == 0 || start >= page.total;
+            let last = page.returned == 0 || start >= total;
             self.apply(batch(page.items)).await?;
-            if last {
+            if shrank && tries_left > 0 {
+                // A row before this page is gone, and one after it moved up.
+                tries_left -= 1;
+                start = 0;
+            } else if last {
                 return Ok(());
             }
         }
     }
 
     /// The list is short, so it is fetched whole; songs only for playlists
-    /// whose own date moved.
+    /// whose own date moved. A new name or cover doesn't move it.
     async fn playlists(&self) -> Result<()> {
         let playlists = self.client.playlists().await?;
         let known: HashMap<ItemId, Option<i64>> = self
@@ -313,12 +364,13 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
             .into_iter()
             .map(|p| (p.id, p.changed_at))
             .collect();
-        for playlist in &playlists {
-            let same = playlist.changed_at.is_some()
-                && known.get(&playlist.id) == Some(&playlist.changed_at);
-            if same {
-                continue;
-            }
+        let same = |p: &Playlist| p.changed_at.is_some() && known.get(&p.id) == Some(&p.changed_at);
+        self.apply(Batch {
+            playlists: playlists.iter().filter(|p| same(p)).cloned().collect(),
+            ..Batch::default()
+        })
+        .await?;
+        for playlist in playlists.iter().filter(|p| !same(p)) {
             let id = playlist.id;
             let entries = match self.client.playlist_entries(id).await {
                 Ok(entries) => entries,
@@ -326,13 +378,15 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
                 Err(ServerError::NotFound | ServerError::Forbidden) => continue,
                 Err(error) => return Err(error.into()),
             };
+            // The date goes in last. Until it does, the songs are fetched
+            // again.
+            self.local(move |l| l.set_playlist_entries(id, &entries))
+                .await?;
             self.apply(Batch {
                 playlists: vec![playlist.clone()],
                 ..Batch::default()
             })
             .await?;
-            self.local(move |l| l.set_playlist_entries(id, &entries))
-                .await?;
         }
         let present: Vec<ItemId> = playlists.iter().map(|p| p.id).collect();
         self.reconcile_kind(Kind::Playlist, present).await
@@ -348,7 +402,14 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
     }
 
     async fn reconcile_kind(&self, kind: Kind, present: Vec<ItemId>) -> Result<()> {
-        match self.local(move |l| l.reconcile(kind, &present)).await? {
+        // A listing that would remove most of the library is only believed when
+        // it comes a second time.
+        let rows = i64::try_from(present.len()).unwrap_or(i64::MAX);
+        let certain = self.number(refused_key(kind)).await? == Some(rows);
+        let done = self
+            .local(move |l| l.reconcile(kind, &present, certain))
+            .await?;
+        match done {
             Some(0) => {}
             Some(n) => {
                 tracing::info!(?kind, n, "removed what the server no longer has");
@@ -359,10 +420,10 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
                     playlists: if kind == Kind::Playlist { n } else { 0 },
                 }));
             }
-            None => tracing::warn!(
-                ?kind,
-                "ignored a listing that would remove most of the library"
-            ),
+            None => {
+                tracing::warn!(?kind, "this listing would remove most of the library");
+                self.store(refused_key(kind), rows).await?;
+            }
         }
         Ok(())
     }
@@ -375,14 +436,22 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
         {
             return Ok(());
         }
+        let (confirmed, cache) = (self.confirmed.clone(), self.cache.clone());
         let changed = self
             .local(move |l| {
-                let unsent = outbox::favorites(l)?;
+                for track in &batch.tracks {
+                    // Another file has taken its place, such as a better rip.
+                    let kept = cache.size_of(track.id);
+                    if kept.is_some() && track.size.is_some() && kept != track.size {
+                        cache.remove(track.id);
+                    }
+                }
+                let chosen = outbox::favorites(l, &confirmed)?;
                 let rows = batch.tracks.iter_mut().map(|t| (t.id, &mut t.user));
                 let rows = rows.chain(batch.albums.iter_mut().map(|a| (a.id, &mut a.user)));
                 for (id, user) in rows.chain(batch.artists.iter_mut().map(|a| (a.id, &mut a.user)))
                 {
-                    if let Some(&favorite) = unsent.get(&id) {
+                    if let Some(&favorite) = chosen.get(&id) {
                         user.favorite = favorite;
                     }
                 }
@@ -399,11 +468,12 @@ impl<F: Fn(Note) + Send + std::marker::Sync> Sync<F> {
         if rows.is_empty() {
             return Ok(());
         }
+        let confirmed = self.confirmed.clone();
         let changed = self
             .local(move |l| {
-                let unsent = outbox::favorites(l)?;
+                let chosen = outbox::favorites(l, &confirmed)?;
                 for (id, user) in &mut rows {
-                    if let Some(&favorite) = unsent.get(id) {
+                    if let Some(&favorite) = chosen.get(id) {
                         user.favorite = favorite;
                     }
                 }

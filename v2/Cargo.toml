@@ -24,7 +24,6 @@ futures-util = "0.3"
 parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["json", "gzip", "brotli", "http2", "rustls", "stream"] }
 rtrb = "0.4.1"
-rubato = "5.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,7 +31,7 @@ symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd
 symphonia-adapter-libopus = "0.3"
 thiserror = "2"
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "sync", "time"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tracing = "0.1"
 uniffi = "0.33"
 uuid = { version = "1", features = ["v4"] }
@@ -55,6 +54,10 @@ debug = "line-tables-only"
 
 # Decoding, resampling and SQLite are the hot loops of the test suite.
 [profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.lyre-signal]
+opt-level = 2
+[profile.dev.package.lyre-engine]
 opt-level = 2
 
 [profile.release]

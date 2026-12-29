@@ -16,6 +16,13 @@ struct Artwork: View {
     @Environment(\.displayScale) private var scale
     @State private var loaded: (url: URL, picture: Picture)?
 
+    private struct Key: Hashable {
+        let url: URL?
+        /// So that a cover that failed is tried again with the connection
+        /// back.
+        let offline: Bool
+    }
+
     var body: some View {
         let url = url
         let picture = loaded.flatMap { $0.url == url ? $0.picture : nil } ?? url.flatMap(ArtworkStore.shared.ready)
@@ -35,11 +42,12 @@ struct Artwork: View {
         }
         .frame(width: side, height: side)
         .clipShape(round ? AnyShape(.circle) : AnyShape(.rect(cornerRadius: radius)))
-        .task(id: url) {
+        .task(id: Key(url: url, offline: app.isOffline)) {
             guard let url else {
                 onTint?(nil)
                 return
             }
+            guard loaded?.url != url else { return }
             guard let picture = await ArtworkStore.shared.picture(url, pixels: pixels), !Task.isCancelled else { return }
             onTint?(picture.tint)
             // A picture that was ready is already on screen.
@@ -66,6 +74,32 @@ struct Artwork: View {
     }
 }
 
+extension Tint {
+    /// This colour at `share` over the background, no lighter than text on top
+    /// of it can bear: small print there is at least 4.5 to 1.
+    nonisolated func over(_ base: Tint, share: Double) -> Tint {
+        func mixed(_ strength: Double) -> Tint {
+            func mix(_ top: Double, _ under: Double) -> Double {
+                top * strength * share + under * (1 - share)
+            }
+            return Tint(red: mix(red, base.red), green: mix(green, base.green), blue: mix(blue, base.blue))
+        }
+        var strength = 1.0
+        while mixed(strength).luminance > 0.05, strength > 0.05 {
+            strength *= 0.95
+        }
+        return mixed(strength)
+    }
+
+    /// As the accessibility guidelines define it.
+    nonisolated var luminance: Double {
+        func linear(_ value: Double) -> Double {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    }
+}
+
 extension Color {
     init(tint: Tint) {
         self.init(.sRGB, red: tint.red, green: tint.green, blue: tint.blue)
@@ -79,7 +113,7 @@ struct TintedHeader: View {
 
     var body: some View {
         LinearGradient(
-            colors: [tint.map(Color.init(tint:))?.opacity(0.55) ?? Palette.raised, Palette.bg],
+            colors: [tint.map { Color(tint: $0.over(Palette.bgTint, share: 0.55)) } ?? Palette.raised, Palette.bg],
             startPoint: .top,
             endPoint: .bottom
         )

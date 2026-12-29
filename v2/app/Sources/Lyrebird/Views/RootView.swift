@@ -1,3 +1,4 @@
+import Accessibility
 import LyrebirdCore
 import SwiftUI
 
@@ -13,7 +14,7 @@ struct RootView: View {
             case .signedOut: SignInView()
             case .ready: LibraryWindow()
             }
-            if navigation.showsNowPlaying {
+            if app.phase == .ready, navigation.showsNowPlaying {
                 NowPlayingView()
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     .zIndex(1)
@@ -36,30 +37,34 @@ private struct LibraryWindow: View {
 
     var body: some View {
         @Bindable var navigation = navigation
-        NavigationSplitView {
-            Sidebar()
-                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 320)
-        } detail: {
-            NavigationStack(path: $navigation.path) {
-                Group {
-                    if navigation.search.trimmingCharacters(in: .whitespaces).isEmpty {
-                        PlaceView(place: navigation.place)
-                    } else {
-                        SearchView(text: navigation.search)
+        // One above the other. An inset around a split view doesn't reach its
+        // columns, so the bar would cover the end of every list.
+        VStack(spacing: 0) {
+            NavigationSplitView {
+                Sidebar()
+                    .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 320)
+            } detail: {
+                NavigationStack(path: $navigation.path) {
+                    Group {
+                        if navigation.isSearching {
+                            SearchView(text: navigation.search)
+                        } else {
+                            PlaceView(place: navigation.place)
+                        }
+                    }
+                    .background(Palette.bg)
+                    .navigationDestination(for: Page.self) { page in
+                        PageView(page: page).background(Palette.bg)
                     }
                 }
-                .background(Palette.bg)
-                .navigationDestination(for: Page.self) { page in
-                    PageView(page: page).background(Palette.bg)
+                .searchable(text: $navigation.search, isPresented: $navigation.searching, prompt: "Songs, albums, artists")
+                .inspector(isPresented: Binding { navigation.panel != nil } set: { if !$0 { navigation.panel = nil } }) {
+                    SidePanel()
+                        .inspectorColumnWidth(min: 280, ideal: 330, max: 440)
                 }
             }
-            .searchable(text: $navigation.search, isPresented: $navigation.searching, prompt: "Songs, albums, artists")
-            .inspector(isPresented: Binding { navigation.panel != nil } set: { if !$0 { navigation.panel = nil } }) {
-                SidePanel()
-                    .inspectorColumnWidth(min: 280, ideal: 330, max: 440)
-            }
+            PlayerBar().padding(.top, 8)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar() }
     }
 }
 
@@ -134,7 +139,7 @@ private struct SyncLabel: View {
                     Text("Reading the library, \(done.formatted()) of \(total.formatted())")
                 }
             case let .offline(reason):
-                Label("Offline. The library still works.", systemImage: "wifi.slash").help(reason)
+                Label("Offline. The library still works.", systemImage: "wifi.slash").help(reason.sentence)
             case .upToDate, .checking, .signedOut:
                 EmptyView()
             }
@@ -155,7 +160,7 @@ struct Breadcrumbs: View {
             ForEach(Array(navigation.path.enumerated()), id: \.offset) { index, page in
                 Image(systemName: "chevron.compact.right").foregroundStyle(Palette.ink3)
                 if index == navigation.path.count - 1 {
-                    Text(page.title).foregroundStyle(Palette.ink2)
+                    Text(page.title).foregroundStyle(Palette.ink)
                 } else {
                     Button(page.title) { navigation.path = Array(navigation.path.prefix(index + 1)) }
                 }
@@ -163,7 +168,7 @@ struct Breadcrumbs: View {
         }
         .buttonStyle(.plain)
         .font(.figtree(.small, .medium))
-        .foregroundStyle(Palette.ink3)
+        .foregroundStyle(Palette.ink2)
         .lineLimit(1)
     }
 }

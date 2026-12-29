@@ -62,8 +62,8 @@ struct AlbumList: View {
     let title: String
 
     @Environment(AppModel.self) private var app
-    @State private var albums: Windowed<Album>?
-    @State private var letters: [LetterStart] = []
+    /// The grid on screen, which stays there until the next one is read.
+    @State private var shown: (query: LibraryQuery, albums: Windowed<Album>, letters: [LetterStart])?
 
     private struct Key: Hashable {
         let query: LibraryQuery
@@ -72,11 +72,12 @@ struct AlbumList: View {
 
     var body: some View {
         Group {
-            if let albums, albums.ready {
-                if albums.count == 0 {
+            if let shown {
+                if shown.albums.count == 0 {
                     ContentUnavailableView("No albums here", systemImage: "square.stack", description: Text("Try fewer filters."))
                 } else {
-                    Grid(albums: albums, letters: letters, title: title, query: query)
+                    // A new order starts at the top.
+                    Grid(albums: shown.albums, letters: shown.letters, title: title).id(shown.query)
                 }
             } else {
                 Color.clear
@@ -85,29 +86,27 @@ struct AlbumList: View {
         .task(id: Key(query: query, version: app.libraryVersion)) {
             await load()
         }
-        .onChange(of: query) { albums = nil }
     }
 
     private func load() async {
         let (core, query) = (app.core, query)
-        let list = albums ?? Windowed(
+        let list = shown.flatMap { $0.query == query ? $0.albums : nil } ?? Windowed(
             count: { Int(try await core.count(kind: .album, filter: query.filter)) },
             fetch: { try await core.albums(query: query, offset: UInt64($0), limit: UInt32($1)) }
         )
         await list.reload()
-        guard !Task.isCancelled else { return }
         let byName = query.sort == .name && !query.descending
-        letters = byName ? (try? await core.sections(kind: .album, filter: query.filter)) ?? [] : []
-        albums = list
+        let letters = byName ? (try? await core.sections(kind: .album, filter: query.filter)) ?? [] : []
+        if !Task.isCancelled { shown = (query, list, letters) }
     }
 
     private struct Grid: View {
         let albums: Windowed<Album>
         let letters: [LetterStart]
         let title: String
-        let query: LibraryQuery
 
         @Environment(Navigation.self) private var navigation
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var position = ScrollPosition()
         @State private var selected: Int?
         @FocusState private var focused: Bool
@@ -136,6 +135,8 @@ struct AlbumList: View {
                     .padding(.bottom, 24)
                 }
                 .scrollPosition($position)
+                // The letters take its place.
+                .scrollIndicators(letters.isEmpty ? .automatic : .never)
                 .focusable()
                 .focusEffectDisabled()
                 .focused($focused)
@@ -182,7 +183,7 @@ struct AlbumList: View {
             guard next >= 0, next < albums.count else { return }
             selected = next
             let top = Self.header + CGFloat(next / columns) * rowHeight
-            withAnimation(Motion.change) {
+            withAnimation(reduceMotion ? nil : Motion.change) {
                 position.scrollTo(y: max(0, top - (page - rowHeight) / 2))
             }
         }

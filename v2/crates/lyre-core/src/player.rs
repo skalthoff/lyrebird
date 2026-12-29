@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use lyre_engine::decode::DecodeError;
 use lyre_engine::{
-    DeviceError, DeviceInfo, Engine, EngineEvent, EntryId, MediaSource, OutputBackend, PlayState,
-    TrackLoad,
+    DeviceError, DeviceId, DeviceInfo, Engine, EngineEvent, EntryId, MediaSource, OutputBackend,
+    PlayState, Snapshot, TrackLoad,
 };
 use lyre_library::Library;
 use lyre_model::{ItemId, Track};
@@ -93,11 +93,20 @@ pub struct NowPlaying {
 pub struct View {
     pub queue: Queue,
     pub now: Option<NowPlaying>,
+    /// The engine's name for what is playing.
+    pub play: Option<EntryId>,
     /// Set while the wanted track isn't in the engine yet.
     pub waiting: Option<Waiting>,
 }
 
 impl View {
+    /// What the engine says about the track on screen. Its own idea of "now"
+    /// can still be the track before: after a gapless join that is what the
+    /// listener hears for as long as the device's latency lasts.
+    pub fn snapshot(&self, engine: &Engine) -> Option<Snapshot> {
+        self.play.and_then(|play| engine.snapshot_of(play))
+    }
+
     fn turn(&mut self, from: PlayState, to: PlayState) {
         if let Some(waiting) = self.waiting.as_mut().filter(|w| w.state == from) {
             waiting.state = to;
@@ -193,6 +202,8 @@ pub enum Msg {
     /// The grace period for this load is over.
     Slow(EntryId),
     DevicesChanged,
+    /// Titles, favourites or anything else that is on screen may be different.
+    LibraryChanged,
 }
 
 #[derive(Debug)]
@@ -259,7 +270,8 @@ struct Active {
     row: EntryId,
     track: Track,
     listen: ListenId,
-    continues: bool,
+    /// The listen was reported. True from the beginning when this play only
+    /// continues it.
     started: bool,
     cancel: Canceller,
 }
@@ -292,9 +304,11 @@ pub struct Player {
     next_failed: Option<EntryId>,
     /// Which listen each recent play belongs to.
     listens: VecDeque<(EntryId, ListenId)>,
+    /// The last play the engine was told to begin with.
+    handed: Option<EntryId>,
+    /// The device playback used last.
+    device: Option<DeviceId>,
     paused: bool,
-    /// The engine ran dry.
-    idle: bool,
     failures: u32,
 }
 
@@ -318,8 +332,9 @@ impl Player {
             replaced: None,
             next_failed: None,
             listens: VecDeque::new(),
+            handed: None,
+            device: None,
             paused: false,
-            idle: true,
             failures: 0,
         }
     }
@@ -343,6 +358,7 @@ impl Player {
                     }
                 }
                 Msg::DevicesChanged => self.follow_device().await,
+                Msg::LibraryChanged => self.read_again().await,
             }
         }
     }
@@ -451,10 +467,38 @@ impl Player {
         (self.parts.notify)(note);
     }
 
+    /// Of the track on screen.
     fn position(&self) -> Duration {
         let view = self.view.lock();
-        view.waiting
-            .map_or_else(|| self.engine.snapshot().position, |w| w.at)
+        view.waiting.map_or_else(
+            || view.snapshot(&self.engine).unwrap_or_default().position,
+            |waiting| waiting.at,
+        )
+    }
+
+    /// The listen under way and how far it is. While another track loads, that
+    /// is still the old one.
+    fn listen(&self) -> Option<(ListenId, Duration)> {
+        let waiting = match &self.loading {
+            Some(loading) => {
+                if let Some(listen) = loading.listen {
+                    return Some((listen, loading.start));
+                }
+                None
+            }
+            None => self.view.lock().waiting.map(|w| w.at),
+        };
+        let current = self.current.as_ref().filter(|c| c.started)?;
+        let heard = || Some(self.engine.snapshot_of(current.play)?.position);
+        Some((current.listen, waiting.or_else(heard)?))
+    }
+
+    fn wanted_state(&self) -> PlayState {
+        if self.paused {
+            PlayState::Paused
+        } else {
+            PlayState::Buffering
+        }
     }
 
     // Loading
@@ -497,12 +541,7 @@ impl Player {
             self.halt().await;
             return;
         };
-        let state = if self.paused {
-            PlayState::Paused
-        } else {
-            PlayState::Buffering
-        };
-        self.show_current(start, state).await;
+        self.show_current(start, self.wanted_state()).await;
         let loading = self.load(&row, start, listen);
         if self.current.is_some() {
             let (to_self, play) = (self.to_self.clone(), loading.play);
@@ -559,6 +598,10 @@ impl Player {
     fn drop_loading(&mut self) {
         if let Some(loading) = self.loading.take() {
             loading.task.abort();
+            if let Some(listen) = loading.listen {
+                let position = loading.start;
+                self.report(listen, Moment::Stopped { position });
+            }
         }
     }
 
@@ -575,8 +618,8 @@ impl Player {
 
     /// Makes the engine's follower match the queue.
     async fn prepare_next(&mut self) {
-        if self.current.is_none() {
-            // `Started` calls this again.
+        if self.current.is_none() || self.loading.is_some() {
+            // `hand_over` calls this again.
             return;
         }
         let upcoming = self.view.lock().queue.upcoming().cloned();
@@ -603,19 +646,13 @@ impl Player {
             };
             match result {
                 Ok(loaded) => self.hand_over(loading, *loaded).await,
-                Err(error) => self.failed(loading.start, &error).await,
+                Err(error) => self.failed(&loading, &error).await,
             }
         } else if self.next_loading.as_ref().is_some_and(|l| l.play == play) {
             let Some(loading) = self.next_loading.take() else {
                 return;
             };
             match result {
-                Ok(loaded) if self.idle => {
-                    // The track before it ended while this one was loading.
-                    self.follow(loading.row).await;
-                    self.hand_over(loading, *loaded).await;
-                    self.note(Note::Queue);
-                }
                 Ok(loaded) => {
                     let fade_in = self.fade_into(&loaded.track);
                     let (active, load) = self.activate(loading, *loaded, fade_in);
@@ -625,9 +662,6 @@ impl Player {
                 Err(error) => {
                     tracing::info!(%error, "the next track isn't ready");
                     self.next_failed = Some(loading.row);
-                    if self.idle {
-                        self.after_idle().await;
-                    }
                 }
             }
         }
@@ -660,7 +694,9 @@ impl Player {
         let listen = loading.listen.unwrap_or(ListenId(loading.play.0));
         self.listens.push_back((loading.play, listen));
         if self.listens.len() > 16 {
-            self.listens.pop_front();
+            let current = self.current.as_ref().map(|c| c.play);
+            let old = self.listens.iter().position(|(p, _)| Some(*p) != current);
+            old.and_then(|i| self.listens.remove(i));
         }
         let cancel = file.0.canceller();
         let load = TrackLoad {
@@ -676,21 +712,20 @@ impl Player {
             row: loading.row,
             track,
             listen,
-            continues: loading.listen.is_some(),
-            started: false,
+            started: loading.listen.is_some(),
             cancel,
         };
         (active, load)
     }
 
     async fn hand_over(&mut self, loading: Loading, loaded: Loaded) {
-        let start = loading.start;
+        let (start, play) = (loading.start, loading.play);
         let (active, load) = self.activate(loading, loaded, Duration::ZERO);
         self.engine.play(load);
         if self.paused {
             self.engine.pause();
         }
-        self.idle = false;
+        self.handed = Some(play);
         // The worker may be blocked reading the old file. The new order is
         // already waiting for it, so the read's failure is never seen as one.
         if let Some(old) = self.current.replace(active) {
@@ -699,12 +734,14 @@ impl Player {
         if let Some(old) = self.replaced.take() {
             old.cancel.cancel();
         }
-        let state = if self.paused {
-            PlayState::Paused
-        } else {
-            PlayState::Buffering
-        };
-        self.view.lock().waiting = Some(Waiting { at: start, state });
+        {
+            let mut view = self.view.lock();
+            view.play = Some(play);
+            view.waiting = Some(Waiting {
+                at: start,
+                state: self.wanted_state(),
+            });
+        }
         self.prepare_next().await;
     }
 
@@ -716,20 +753,32 @@ impl Player {
             EngineEvent::Ended {
                 entry, position, ..
             } => self.ended(entry, position),
-            EngineEvent::NextNeeded { .. } => self.prepare_next().await,
+            EngineEvent::NextNeeded { .. } => {
+                // If it couldn't be fetched before, there is time for one more
+                // try.
+                self.next_failed = None;
+                self.prepare_next().await;
+            }
             EngineEvent::StateChanged(state) => {
-                if state == PlayState::Playing && self.loading.is_none() {
+                let ours = |c: &Active| self.engine.snapshot_of(c.play).is_some();
+                if state == PlayState::Playing
+                    && self.loading.is_none()
+                    && self.current.as_ref().is_some_and(ours)
+                {
                     self.view.lock().waiting = None;
                 }
                 self.note(Note::State);
             }
-            EngineEvent::TrackFailed { entry, error } => self.track_failed(entry, &error).await,
+            EngineEvent::TrackFailed {
+                entry,
+                position,
+                error,
+            } => self.track_failed(entry, position, &error).await,
             EngineEvent::DeviceFailed(error) => self.device_failed(&error).await,
-            EngineEvent::Idle => {
-                // An `Idle` from before the latest `play` says nothing.
-                let ended = self.engine.snapshot().entry.is_none();
-                if ended && self.loading.is_none() {
-                    self.idle = true;
+            EngineEvent::Idle { since } => {
+                // Without a current track, playback was stopped on purpose.
+                let ours = self.handed == Some(since) && self.current.is_some();
+                if ours && self.loading.is_none() {
                     self.after_idle().await;
                 }
             }
@@ -737,25 +786,16 @@ impl Player {
     }
 
     async fn started(&mut self, play: EntryId) {
-        self.failures = 0;
-        if self.current.as_ref().is_some_and(|c| c.play == play) {
-            // The track asked for.
-        } else {
-            let from_next = self.next.as_ref().is_some_and(|n| n.play == play);
-            let follower = if from_next {
-                self.next.take()
-            } else {
-                self.replaced.take_if(|r| r.play == play)
-            };
-            let Some(follower) = follower else {
+        if self.current.as_ref().is_none_or(|c| c.play != play) {
+            let next = self.next.take_if(|n| n.play == play);
+            let Some(follower) = next.or_else(|| self.replaced.take_if(|r| r.play == play)) else {
                 return;
             };
             let row = follower.row;
-            let known = self.follow(row).await;
             if let Some(old) = self.current.replace(follower) {
                 old.cancel.cancel();
             }
-            if !known {
+            if self.loading.is_none() && !self.follow(row) {
                 // The row was removed just as it began.
                 let moved = self.view.lock().queue.skip_next().is_some();
                 if moved {
@@ -767,29 +807,32 @@ impl Player {
                 return;
             }
         }
-        let position = self.engine.snapshot().position;
+        if self.loading.is_some() {
+            // Something else was chosen since, and this one is about to go.
+            return;
+        }
+        self.failures = 0;
         if let Some(current) = &mut self.current {
             let first = !std::mem::replace(&mut current.started, true);
-            if first && !current.continues {
-                let report = Report::now(
-                    current.listen,
-                    Moment::Started {
-                        track: current.track.id,
-                        position,
-                    },
-                );
-                let _ = self.parts.reports.send(report);
-            }
-            let mut view = self.view.lock();
-            view.now = Some(NowPlaying {
-                row: current.row,
-                track: current.track.clone(),
-            });
-            if self.loading.is_none() {
+            let (listen, track) = (current.listen, current.track.clone());
+            let row = current.row;
+            {
+                let mut view = self.view.lock();
+                view.play = Some(play);
+                view.now = Some(NowPlaying {
+                    row,
+                    track: track.clone(),
+                });
                 view.waiting = None;
             }
+            if first {
+                let (track, position) = (track.id, self.position());
+                self.report(listen, Moment::Started { track, position });
+                if self.paused {
+                    self.report(listen, Moment::Paused { position });
+                }
+            }
         }
-        self.idle = false;
         self.note(Note::NowPlaying);
         self.note(Note::State);
         self.queue_changed().await;
@@ -797,7 +840,7 @@ impl Player {
 
     /// Moves the queue to `row`, which is normally the next one. False when it
     /// is no longer there.
-    async fn follow(&mut self, row: EntryId) -> bool {
+    fn follow(&self, row: EntryId) -> bool {
         let queue = &mut self.view.lock().queue;
         if queue.upcoming().is_some_and(|r| r.entry == row) {
             queue.advance();
@@ -806,15 +849,17 @@ impl Player {
         queue.jump(row).is_some()
     }
 
-    fn ended(&mut self, play: EntryId, position: Duration) {
+    fn ended(&self, play: EntryId, position: Duration) {
         let Some(&(_, listen)) = self.listens.iter().find(|(p, _)| *p == play) else {
             return;
         };
-        let continues = self
-            .current
-            .as_ref()
-            .is_some_and(|c| c.play != play && c.listen == listen);
-        if !continues {
+        let current = self.current.as_ref().filter(|c| c.play != play);
+        let goes_on = current.is_some_and(|c| c.listen == listen)
+            || self
+                .loading
+                .as_ref()
+                .is_some_and(|l| l.listen == Some(listen));
+        if !goes_on {
             self.report(listen, Moment::Stopped { position });
         }
     }
@@ -826,50 +871,66 @@ impl Player {
     /// The engine has nothing left to play. Usually that is the end of the
     /// queue; sometimes the next track is late or was refused.
     async fn after_idle(&mut self) {
-        if self.next_loading.is_some() {
-            let mut view = self.view.lock();
-            view.waiting = Some(Waiting {
-                at: Duration::ZERO,
-                state: PlayState::Buffering,
-            });
-            drop(view);
-            self.note(Note::State);
-            return;
-        }
-        let more = self.view.lock().queue.upcoming().is_some();
-        if more {
-            self.view.lock().queue.advance();
+        self.current = None;
+        let next = {
+            let queue = &mut self.view.lock().queue;
+            let next = queue.upcoming().map(|row| row.entry);
+            queue.advance();
+            if queue.current().is_none() {
+                // The last row was removed while it played.
+                queue.skip_previous();
+            }
+            next
+        };
+        let coming = self.next_loading.take_if(|l| Some(l.row) == next);
+        if coming.is_some() {
+            // It is late. From now on it is the one that is wanted.
+            self.loading = coming;
+            self.show_current(Duration::ZERO, self.wanted_state()).await;
+        } else if next.is_some() {
             self.begin(Duration::ZERO, None).await;
-            self.queue_changed().await;
         } else {
-            self.current = None;
-            self.show_current(Duration::ZERO, PlayState::Stopped).await;
+            self.halt().await;
         }
+        self.queue_changed().await;
     }
 
-    async fn track_failed(&mut self, play: EntryId, error: &DecodeError) {
-        if self.next.as_ref().is_some_and(|n| n.play == play) {
-            self.next_failed = self.next.take().map(|n| n.row);
+    async fn track_failed(&mut self, play: EntryId, position: Duration, error: &DecodeError) {
+        if let Some(next) = self.next.take_if(|n| n.play == play) {
+            self.next_failed = Some(next.row);
             return;
         }
         let Some(current) = self.current.take_if(|c| c.play == play) else {
             return;
         };
-        let at = self.engine.snapshot().position;
+        if self.loading.is_some() {
+            // Something else was chosen since.
+            return;
+        }
         self.note(Note::Failed(format!("“{}”: {error}", current.track.title)));
         if matches!(error, DecodeError::Io(_)) {
             // The connection is gone, so the next track would fail too. Stay
             // here, ready to go on.
-            self.drop_next();
             self.paused = true;
             self.silence();
-            self.show_current(at, PlayState::Paused).await;
+            self.show_current(position, PlayState::Paused).await;
+            self.save(position).await;
+        } else if self.next.is_some() && self.failures + 1 < FAILURES {
+            // The engine goes on into the next track by itself. `Started`
+            // follows, or `Idle` if that one fails as well.
+            self.failures += 1;
+            self.current = Some(current);
         } else {
             self.skip_failed().await;
         }
     }
 
-    async fn failed(&mut self, start: Duration, error: &LoadError) {
+    /// The wanted track couldn't be fetched.
+    async fn failed(&mut self, loading: &Loading, error: &LoadError) {
+        let position = loading.start;
+        if let Some(listen) = loading.listen {
+            self.report(listen, Moment::Stopped { position });
+        }
         let title = self.view.lock().now.as_ref().map(|n| n.track.title.clone());
         self.note(Note::Failed(match title {
             Some(title) => format!("“{title}”: {error}"),
@@ -883,7 +944,7 @@ impl Player {
             LoadError::Server(_) => {
                 self.silence();
                 self.paused = true;
-                self.show_current(start, PlayState::Paused).await;
+                self.show_current(position, PlayState::Paused).await;
             }
         }
     }
@@ -905,6 +966,34 @@ impl Player {
         self.pause().await;
     }
 
+    /// Reads the tracks in use from the library again, so that a heart or a
+    /// title changed since is right on screen.
+    async fn read_again(&mut self) {
+        let shown = self.view.lock().now.as_ref().map(|n| n.track.id);
+        if let Some(track) = self.reread(shown).await {
+            let mut view = self.view.lock();
+            let now = view.now.as_mut().filter(|n| n.track.id == track.id);
+            let changed = now.is_some_and(|now| {
+                let changed = now.track != track;
+                now.track = track;
+                changed
+            });
+            drop(view);
+            if changed {
+                self.note(Note::NowPlaying);
+            }
+        }
+        // The next one goes on screen without another look at the library.
+        let next = self.reread(self.next.as_ref().map(|n| n.track.id)).await;
+        if let (Some(next), Some(track)) = (&mut self.next, next) {
+            next.track = track;
+        }
+    }
+
+    async fn reread(&self, id: Option<ItemId>) -> Option<Track> {
+        self.track(id?).await
+    }
+
     // Transport
 
     async fn pause(&mut self) {
@@ -912,13 +1001,13 @@ impl Player {
             return;
         }
         self.engine.pause();
+        if let Some((listen, position)) = self.listen() {
+            self.report(listen, Moment::Paused { position });
+        }
         let position = self.position();
         self.view
             .lock()
             .turn(PlayState::Buffering, PlayState::Paused);
-        if let Some(current) = self.current.as_ref().filter(|c| c.started) {
-            self.report(current.listen, Moment::Paused { position });
-        }
         self.note(Note::State);
         self.save(position).await;
     }
@@ -928,44 +1017,50 @@ impl Player {
         self.view
             .lock()
             .turn(PlayState::Paused, PlayState::Buffering);
-        if self.loading.is_some() {
-            self.note(Note::State);
-            return;
+        if was_paused && let Some((listen, position)) = self.listen() {
+            self.report(listen, Moment::Resumed { position });
         }
-        if self.current.is_none() {
-            // Stopped at the end, after a failure, or just started up.
-            let at = self.view.lock().waiting.map_or(Duration::ZERO, |w| w.at);
-            self.failures = 0;
-            self.begin(at, None).await;
-            return;
-        }
-        self.engine.resume();
-        if was_paused && let Some(current) = self.current.as_ref().filter(|c| c.started) {
-            self.report(
-                current.listen,
-                Moment::Resumed {
-                    position: self.position(),
-                },
-            );
+        if self.loading.is_none() {
+            if self.current.is_none() {
+                // Stopped at the end, after a failure, or just started up.
+                let at = self.view.lock().waiting.map_or(Duration::ZERO, |w| w.at);
+                self.failures = 0;
+                self.begin(at, None).await;
+                return;
+            }
+            self.engine.resume();
         }
         self.note(Note::State);
     }
 
     fn seek(&mut self, to: Duration) {
-        let from = self.position();
-        if let Some(loading) = &mut self.loading {
-            loading.start = to;
-        }
-        if let Some(waiting) = &mut self.view.lock().waiting {
-            waiting.at = to;
-        }
-        if self.loading.is_none()
-            && let Some(current) = &self.current
-        {
-            self.engine.seek(to);
-            if current.started {
-                self.report(current.listen, Moment::Seeked { from, to });
+        let listen = self.listen();
+        let listen = match &mut self.loading {
+            Some(loading) => {
+                loading.start = to;
+                // Otherwise it belongs to the track that is on its way out.
+                listen.filter(|_| loading.listen.is_some())
             }
+            None => {
+                if self.current.is_some() {
+                    self.engine.seek(to);
+                }
+                listen
+            }
+        };
+        {
+            let mut view = self.view.lock();
+            let state = PlayState::Paused;
+            match &mut view.waiting {
+                Some(waiting) => waiting.at = to,
+                // The engine gets there a moment later and has no reason to
+                // say so.
+                None if self.paused => view.waiting = Some(Waiting { at: to, state }),
+                None => {}
+            }
+        }
+        if let Some((listen, from)) = listen {
+            self.report(listen, Moment::Seeked { from, to });
         }
         self.note(Note::State);
     }
@@ -974,6 +1069,7 @@ impl Player {
     fn silence(&mut self) {
         self.drop_next();
         self.engine.stop();
+        self.view.lock().play = None;
         for old in [self.current.take(), self.replaced.take()]
             .into_iter()
             .flatten()
@@ -994,11 +1090,15 @@ impl Player {
         self.follow_device().await;
         let new = &self.parts.settings;
         if old.loudness != new.loudness {
-            if let Some(current) = self.current.as_ref().filter(|c| c.started) {
-                let (at, listen) = (self.position(), current.listen);
-                self.begin(at, Some(listen)).await;
+            // The gain is part of a load, so what plays is loaded again.
+            if let Some(loading) = self.loading.take() {
+                loading.task.abort();
+                self.begin(loading.start, loading.listen).await;
+            } else if let Some(current) = &self.current {
+                let listen = current.started.then_some(current.listen);
+                self.begin(self.position(), listen).await;
             }
-        } else if old.crossfade_ms != new.crossfade_ms && self.current.is_some() {
+        } else if old.crossfade_ms != new.crossfade_ms {
             self.drop_next();
             self.prepare_next().await;
         }
@@ -1006,17 +1106,32 @@ impl Player {
 
     async fn follow_device(&mut self) {
         let backend = self.parts.backend.clone();
-        let devices = tokio::task::spawn_blocking(move || backend.devices()).await;
-        let devices = match devices {
-            Ok(Ok(devices)) => devices,
+        let found = tokio::task::spawn_blocking(move || {
+            let default = backend.default_device().ok().flatten();
+            backend.devices().map(|devices| (devices, default))
+        });
+        let mut config = self.parts.settings.engine_config();
+        match found.await {
+            Ok(Ok((devices, default))) => {
+                config.device = device_for(&self.parts.settings, &devices).map(|d| d.id);
+                let used = config.device.clone().or(default);
+                let old = std::mem::replace(&mut self.device, used);
+                let lost = old.is_some_and(|old| devices.iter().all(|d| d.id != old));
+                if lost && config.device.is_none() {
+                    // The engine says so itself while it has the device open.
+                    // Between two tracks it hasn't.
+                    let playing = self.loading.is_some() || self.current.is_some();
+                    if playing {
+                        self.pause().await;
+                    }
+                }
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "can't list output devices");
-                Vec::new()
+                config.device.clone_from(&self.device);
             }
-            Err(_) => Vec::new(),
-        };
-        let mut config = self.parts.settings.engine_config();
-        config.device = device_for(&self.parts.settings, &devices).map(|d| d.id);
+            Err(_) => config.device.clone_from(&self.device),
+        }
         self.engine.configure(config);
         self.note(Note::State);
     }
@@ -1027,14 +1142,26 @@ impl Player {
         let saved = {
             let view = self.view.lock();
             let (rows, current) = view.queue.rows();
-            let current = current.unwrap_or(0);
+            // A removed row that still plays has no index and isn't kept.
+            let next = || {
+                let next = view.queue.upcoming()?.entry;
+                rows.iter().position(|row| row.entry == next)
+            };
+            let (current, position) = match current {
+                Some(current) => (current, position),
+                None => {
+                    let last = rows.len().saturating_sub(1);
+                    (next().unwrap_or(last), Duration::ZERO)
+                }
+            };
             let first = current.saturating_sub(SAVED_BEFORE);
-            let rows = rows.iter().skip(first).take(SAVED_ROWS);
+            let rows = &rows[first..rows.len().min(first + SAVED_ROWS)];
             Saved {
-                tracks: rows.map(|r| r.track).collect(),
+                tracks: rows.iter().map(|r| r.track).collect(),
                 current: current - first,
                 position_ms: u64::try_from(position.as_millis()).unwrap_or(0),
                 repeat: view.queue.repeat(),
+                original: view.queue.unshuffled(rows),
             }
         };
         let Ok(text) = serde_json::to_string(&saved) else {
@@ -1050,13 +1177,13 @@ impl Player {
         let Some(saved) = text.and_then(|t| serde_json::from_str::<Saved>(&t).ok()) else {
             return;
         };
-        if saved.tracks.is_empty() {
-            return;
-        }
         {
             let queue = &mut self.view.lock().queue;
             queue.set_repeat(saved.repeat);
-            queue.replace(&saved.tracks, saved.current.min(saved.tracks.len() - 1));
+            queue.restore(&saved.tracks, saved.current, saved.original.as_deref());
+        }
+        if saved.tracks.is_empty() {
+            return;
         }
         self.paused = true;
         self.show_current(Duration::from_millis(saved.position_ms), PlayState::Paused)
@@ -1065,10 +1192,9 @@ impl Player {
     }
 
     async fn close(&mut self) {
-        let position = self.position();
-        self.save(position).await;
-        if let Some(current) = self.current.as_ref().filter(|c| c.started) {
-            self.report(current.listen, Moment::Stopped { position });
+        self.save(self.position()).await;
+        if let Some((listen, position)) = self.listen() {
+            self.report(listen, Moment::Stopped { position });
         }
         self.drop_loading();
         self.silence();
@@ -1081,4 +1207,7 @@ struct Saved {
     current: usize,
     position_ms: u64,
     repeat: Repeat,
+    /// While shuffle is on, the order to restore, as indexes into `tracks`.
+    #[serde(default)]
+    original: Option<Vec<usize>>,
 }

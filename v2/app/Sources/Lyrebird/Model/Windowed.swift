@@ -48,6 +48,29 @@ final class Windowed<Item: Sendable> {
         return offset < page.items.count ? page.items[offset] : nil
     }
 
+    /// The rows at these places, in order. Reads those that aren't in memory,
+    /// so an action on a selection never leaves out a row that wasn't on
+    /// screen.
+    func items(at indexes: IndexSet) async throws -> [Item] {
+        var found: [Item] = []
+        for range in indexes.rangeView {
+            var next = range.lowerBound
+            while next < range.upperBound {
+                let number = next / pageSize
+                if let page = pages[number], page.loaded {
+                    let end = min(range.upperBound, (number + 1) * pageSize)
+                    found += page.items.dropFirst(next - number * pageSize).prefix(end - next)
+                    next = end
+                } else {
+                    let end = min(range.upperBound, next + 2000)
+                    found += try await fetch(next, end - next)
+                    next = end
+                }
+            }
+        }
+        return found
+    }
+
     /// Reads the length and every page in use again. Rows keep showing what
     /// they had until the new ones are there.
     func reload() async {
@@ -59,6 +82,9 @@ final class Windowed<Item: Sendable> {
         ready = true
         for (number, page) in pages {
             load(page, number: number)
+        }
+        for task in pages.values.map(\.task) {
+            await task?.value
         }
     }
 

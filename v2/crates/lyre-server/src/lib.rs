@@ -6,7 +6,12 @@
 
 pub mod api;
 pub mod cache;
+mod dto;
+mod http;
 pub mod socket;
+
+#[cfg(test)]
+mod tests;
 
 pub use api::{
     Account, Client, Credentials, ItemPage, ListenReport, Page, PlaybackReport, ServerInfo,
@@ -16,6 +21,8 @@ pub use socket::{Socket, SocketEvent};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ServerError {
+    #[error("that isn't a server address: {0}")]
+    BadAddress(String),
     #[error("the server can't be reached: {0}")]
     Unreachable(String),
     /// Sign in again.
@@ -34,6 +41,11 @@ pub enum ServerError {
     Status { status: u16, message: String },
     #[error("the server's answer made no sense: {0}")]
     Malformed(String),
+    /// The audio cache has nowhere to put the file.
+    #[error("the disk is full")]
+    DiskFull,
+    #[error("the audio cache can't be used: {0}")]
+    Disk(String),
 }
 
 impl ServerError {

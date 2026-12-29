@@ -40,30 +40,27 @@ struct AlbumView: View {
 
     private func header(_ page: AlbumPage) -> some View {
         let album = page.album
-        return HStack(alignment: .bottom, spacing: 28) {
-            Artwork(id: album.id, tag: album.imageTag, blurhash: album.blurhash, side: 240, radius: Radius.large) { tint = $0 }
+        return PageHeader {
+            Artwork(id: album.id, tag: album.imageTag, blurhash: album.blurhash, side: $0 ? 140 : 240, radius: Radius.large) { tint = $0 }
                 .shadow(color: .black.opacity(0.4), radius: 24, y: 12)
-            VStack(alignment: .leading, spacing: 10) {
-                Breadcrumbs()
-                Text(album.title)
-                    .font(.figtree(album.title.count > 28 ? .display : .hero, .display))
-                    .lineLimit(3)
-                    .minimumScaleFactor(0.6)
-                    .textSelection(.enabled)
-                ArtistLinks(artists: album.artists)
-                    .font(.figtree(.title, .semibold))
-                Text(facts(page))
-                    .font(.figtree(.body))
-                    .foregroundStyle(Palette.ink2)
-                PlayButtons(source: .album(id: album.id)) {
-                    FavoriteButton(id: album.id, isOn: album.favorite)
-                        .font(.system(size: 18))
-                }
-                .padding(.top, 6)
+        } words: {
+            Breadcrumbs()
+            Text(album.title)
+                .font(.figtree(album.title.count > 28 ? .display : .hero, .display))
+                .lineLimit(3)
+                .minimumScaleFactor(0.6)
+                .textSelection(.enabled)
+            ArtistLinks(artists: album.artists)
+                .font(.figtree(.title, .semibold))
+            Text(facts(page))
+                .font(.figtree(.body))
+                .foregroundStyle(Palette.ink2)
+            PlayButtons(source: .album(id: album.id)) {
+                FavoriteButton(id: album.id, isOn: album.favorite)
+                    .font(.system(size: 18))
             }
+            .padding(.top, 6)
         }
-        .padding(.horizontal, 32)
-        .padding(.top, 28)
     }
 
     /// Year, length and format: what the sleeve would say.
@@ -91,11 +88,35 @@ struct AlbumView: View {
                         .padding(.bottom, 8)
                 }
                 TrackRow(track: track, album: page.album, isCurrent: player.track?.id == track.id) {
-                    app.play(.album(id: page.album.id), start: index, shuffle: false)
+                    app.play(.album(id: page.album.id), start: index, track: track.id, shuffle: false)
                 }
             }
         }
         .padding(.horizontal, 20)
+    }
+}
+
+/// A picture with words beside it, or below it when the page is narrow.
+struct PageHeader<Cover: View, Words: View>: View {
+    /// Given true for the narrow page.
+    @ViewBuilder let cover: (Bool) -> Cover
+    @ViewBuilder let words: Words
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .bottom, spacing: 28) {
+                cover(false)
+                // The ideal width decides, and a long title's own is one line.
+                VStack(alignment: .leading, spacing: 10) { words }
+                    .frame(minWidth: 340, idealWidth: 340, maxWidth: .infinity, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: 20) {
+                cover(true)
+                VStack(alignment: .leading, spacing: 10) { words }
+            }
+        }
+        .padding(.horizontal, 32)
+        .padding(.top, 28)
     }
 }
 
@@ -106,6 +127,15 @@ struct PlayButtons<Extra: View>: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row
+            row.labelStyle(.iconOnly)
+        }
+        .controlSize(.large)
+        .font(.figtree(.body, .semibold))
+    }
+
+    private var row: some View {
         HStack(spacing: 12) {
             Button("Play", systemImage: "play.fill") { app.play(source, shuffle: false) }
                 .buttonStyle(.glassProminent)
@@ -113,8 +143,7 @@ struct PlayButtons<Extra: View>: View {
                 .buttonStyle(.glass)
             extra
         }
-        .controlSize(.large)
-        .font(.figtree(.body, .semibold))
+        .fixedSize()
     }
 }
 
@@ -147,7 +176,7 @@ struct TrackRow: View {
                 } else if hovering {
                     Image(systemName: "play.fill")
                 } else if album != nil {
-                    Text(track.number.map(String.init) ?? "").foregroundStyle(Palette.ink3)
+                    Text(track.number.map(String.init) ?? "").foregroundStyle(Palette.ink2)
                 } else {
                     Artwork(id: track.pictureId, tag: track.imageTag, side: 36)
                 }
@@ -169,7 +198,7 @@ struct TrackRow: View {
             }
             Text(Format.time(track.durationMs))
                 .font(.figtree(.small).monospacedDigit())
-                .foregroundStyle(Palette.ink3)
+                .foregroundStyle(Palette.ink2)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
@@ -233,7 +262,7 @@ struct Shelf: View {
                 .padding(.horizontal, 32)
             }
             .scrollTargetBehavior(.viewAligned)
-            .scrollIndicators(.never)
+            .scrollIndicators(.hidden)
         }
     }
 }

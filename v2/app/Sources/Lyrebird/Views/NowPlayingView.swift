@@ -7,6 +7,8 @@ struct NowPlayingView: View {
     @Environment(PlayerModel.self) private var player
     @Environment(Navigation.self) private var navigation
     @State private var tint: Tint?
+    @State private var showsSignal = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         GeometryReader { space in
@@ -30,7 +32,11 @@ struct NowPlayingView: View {
                                     .foregroundStyle(Palette.ink2)
                                 Spacer()
                                 FavoriteButton(id: track.id, isOn: track.favorite).font(.system(size: 18))
-                                SignalBadge()
+                                // The side panel is behind this page.
+                                SignalBadge { showsSignal.toggle() }
+                                    .popover(isPresented: $showsSignal) {
+                                        SignalPanel().frame(width: 330, height: 440)
+                                    }
                             }
                         }
                         Scrubber()
@@ -64,6 +70,12 @@ struct NowPlayingView: View {
         }
         .animation(Motion.artwork, value: player.track?.pictureId)
         .animation(Motion.artwork, value: tint)
+        // Takes the keyboard off the page behind, where Return would play the
+        // selected song, and lets Escape reach this one.
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focused)
+        .onAppear { focused = true }
         .onExitCommand { navigation.showsNowPlaying = false }
         .accessibilityAddTraits(.isModal)
     }

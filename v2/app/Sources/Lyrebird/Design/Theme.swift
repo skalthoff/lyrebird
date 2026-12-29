@@ -4,6 +4,8 @@ import SwiftUI
 /// the artwork.
 enum Palette {
     static let bg = Color(hex: 0x0C0622)
+    /// `bg` for working out a mix with it.
+    static let bgTint = Tint(red: 12 / 255, green: 6 / 255, blue: 34 / 255)
     static let raised = Color(hex: 0x140B30)
     static let surface = Color(hex: 0x7E72AF).opacity(0.12)
     static let surfaceHover = Color(hex: 0x7E72AF).opacity(0.20)
@@ -63,7 +65,7 @@ enum Weight: String {
 }
 
 extension Font {
-    static func figtree(_ size: TypeSize, _ weight: Weight = .regular) -> Font {
+    static func figtree(_ size: TypeSize, _ weight: Lyrebird.Weight = .regular) -> Font {
         .custom(weight.rawValue, size: size.rawValue, relativeTo: size.style)
     }
 }

@@ -2,3 +2,5 @@
 module_name = "LyrebirdCore"
 ffi_module_name = "LyrebirdFFI"
 generate_immutable_records = true
+# The app has its own, which shows the message and not the case's name.
+omit_localized_error_conformance = true

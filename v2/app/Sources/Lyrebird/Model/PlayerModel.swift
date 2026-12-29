@@ -17,16 +17,19 @@ final class PlayerModel {
     private(set) var signal: SignalPath?
     private(set) var dongle: DongleStatus?
     private(set) var settings: SoundSettings
+    /// Goes up with every change, a seek included. Views that show the time
+    /// read it, because a seek while paused changes nothing else they see.
+    private(set) var version = 0
 
-    /// Goes up when the queue has to be read again.
-    private(set) var queueVersion = 0
     let queue: Windowed<QueueRow>
     /// Position of the current track in the whole queue.
     private(set) var queueIndex: Int?
 
     @ObservationIgnored let core: MusicCore
+    @ObservationIgnored var onFailure: (Error) -> Void = { _ in }
     @ObservationIgnored private var mediaKeys: MediaKeys?
     @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private var reading: Task<Void, Never>?
 
     var isPlaying: Bool {
         status == .playing || status == .buffering
@@ -37,6 +40,7 @@ final class PlayerModel {
         settings = core.settings()
         queue = Windowed(
             pageSize: 50,
+            pagesKept: 200,
             count: { Int(try await core.queue(offset: 0, limit: 0).total) },
             fetch: { offset, limit in
                 try await core.queue(offset: UInt32(offset), limit: UInt32(limit)).rows
@@ -74,6 +78,7 @@ final class PlayerModel {
         if shuffle != now.shuffle { shuffle = now.shuffle }
         if repeatMode != now.repeat { repeatMode = now.repeat }
         if underruns != now.underruns { underruns = now.underruns }
+        version += 1
         mediaKeys?.show(now)
         refreshSignal()
     }
@@ -88,11 +93,12 @@ final class PlayerModel {
     }
 
     func queueChanged() {
-        Task {
+        reading?.cancel()
+        reading = Task {
             let page = try? await core.queue(offset: 0, limit: 0)
-            queueIndex = page?.current.map(Int.init)
+            // The rows first, or the marker moves while the old ones are shown.
             await queue.reload()
-            queueVersion += 1
+            if !Task.isCancelled { queueIndex = page?.current.map(Int.init) }
         }
         refresh()
     }
@@ -131,7 +137,11 @@ final class PlayerModel {
         saving = Task {
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled else { return }
-            try? await core.setSettings(settings: settings)
+            do {
+                try await core.setSettings(settings: settings)
+            } catch {
+                onFailure(error)
+            }
             refreshSignal()
         }
     }

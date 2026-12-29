@@ -46,6 +46,36 @@ import Testing
         #expect(await asked.offsets == [0, 10, 20, 30, 0])
     }
 
+    @Test func aSelectionIncludesRowsThatWereNeverShown() async throws {
+        let list = Windowed<Int>(pageSize: 100, count: { 5000 }) { offset, limit in
+            Array(offset..<min(5000, offset + limit))
+        }
+        await list.reload()
+        while list[250] == nil {
+            await Task.yield()
+        }
+        #expect(try await list.items(at: IndexSet(integersIn: 0..<5000)) == Array(0..<5000))
+        #expect(try await list.items(at: [3, 199, 200, 299, 300, 4999]) == [3, 199, 200, 299, 300, 4999])
+        #expect(try await list.items(at: []) == [])
+    }
+
+    @Test func aListReadAgainKeepsItsPagesAndTheirRows() async {
+        let numbers = Numbers()
+        let list = Windowed<Int>(pageSize: 10, count: { await numbers.all.count }) { offset, limit in
+            await Array(numbers.all.dropFirst(offset).prefix(limit))
+        }
+        await list.reload()
+        while list[5] == nil {
+            await Task.yield()
+        }
+        await numbers.set(Array(100..<104))
+        await list.reload()
+        // At once, without a moment in which the old row is shown.
+        #expect(list.count == 4)
+        #expect(list[0] == 100)
+        #expect(list[5] == nil)
+    }
+
     @Test func theCurrentLyricAllowsForTheRadioLink() {
         let lines = [
             LyricLine(startMs: 1000, text: "one"), LyricLine(startMs: 2000, text: "two"), LyricLine(startMs: 3000, text: "three"),
@@ -74,6 +104,36 @@ import Testing
         #expect(settings.with(fixedRate: .some(nil)).fixedRate == nil)
     }
 
+    @Test func smallPrintCanBeReadOverAnyCover() {
+        let small = Tint(red: 179 / 255, green: 169 / 255, blue: 214 / 255).luminance
+        for cover in [Tint(red: 1, green: 1, blue: 1), Tint(red: 1, green: 0.9, blue: 0), Tint(red: 0, green: 0, blue: 0)] {
+            let behind = cover.over(Palette.bgTint, share: 0.55).luminance
+            #expect((small + 0.05) / (behind + 0.05) >= 4.5)
+        }
+        // A cover that is dark already keeps its own colour.
+        let dark = Tint(red: 0.3, green: 0.05, blue: 0.05).over(Tint(red: 0, green: 0, blue: 0), share: 0.5)
+        #expect(dark == Tint(red: 0.15, green: 0.025, blue: 0.025))
+    }
+
+    @Test func aReasonFromTheCoreReadsAsASentence() {
+        #expect("the disk is full".sentence == "The disk is full.")
+        #expect("“Song”: it broke.".sentence == "“Song”: it broke.")
+        #expect("".sentence == "")
+        #expect(LyrebirdError.Failed(reason: "it broke").localizedDescription == "It broke.")
+    }
+
+    @Test func searchingShowsItsResultsAndNotThePageOnTop() {
+        let navigation = Navigation()
+        navigation.open(.album(id: "1", title: "One"))
+        navigation.search = " "
+        #expect(navigation.path.count == 1)
+        navigation.search = "bj"
+        #expect(navigation.path.isEmpty)
+        navigation.open(.album(id: "2", title: "Two"))
+        #expect(navigation.path == [.album(id: "2", title: "Two")])
+        #expect(!navigation.isSearching)
+    }
+
     @Test func leavingAPlaceForgetsItsPath() {
         let navigation = Navigation()
         navigation.go(to: .albums)
@@ -85,6 +145,14 @@ import Testing
         navigation.open(.artist(id: "2", name: "Two"))
         navigation.go(to: .songs)
         #expect(navigation.path.isEmpty)
+    }
+}
+
+private actor Numbers {
+    private(set) var all = Array(0..<30)
+
+    func set(_ new: [Int]) {
+        all = new
     }
 }
 

@@ -143,17 +143,20 @@ impl MusicCore {
 
     // Playing
 
-    /// Queues everything in `source`. `start` is the position to begin at.
-    pub async fn play(&self, source: Source, start: u32, shuffle: Option<bool>) -> Result<()> {
+    /// Queues everything in `source` and begins at position `start`. Name the
+    /// `track` that was drawn there, in case the list has changed since.
+    pub async fn play(
+        &self,
+        source: Source,
+        start: u32,
+        track: Option<String>,
+        shuffle: Option<bool>,
+    ) -> Result<()> {
         let source = source.try_into()?;
-        self.network(move |core| async move {
-            let tracks = core.resolve(source).await?;
-            core.command(Command::Play {
-                tracks,
-                start: start as usize,
-                shuffle,
-            })
-        })
+        let track = track.as_deref().map(parse).transpose()?;
+        self.network(
+            move |core| async move { core.play(source, start as usize, track, shuffle).await },
+        )
         .await
     }
 

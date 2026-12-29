@@ -1,0 +1,10 @@
+# This file replaces the workspace's for this crate.
+allow-unwrap-in-tests = true
+
+# render.rs denies these: a callback that waits for a lock misses its deadline.
+disallowed-types = [
+    "std::sync::Mutex",
+    "std::sync::RwLock",
+    "std::sync::Condvar",
+    "std::sync::Barrier",
+]

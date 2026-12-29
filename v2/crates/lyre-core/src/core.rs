@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lyre_engine::{DeviceInfo, Engine, OutputBackend, PlayState};
+use lyre_engine::{DeviceInfo, Engine, OutputBackend, PlayState, Snapshot};
 use lyre_library::{Changed, Filter, Library, LibraryError, Query, Sort};
 use lyre_model::{ItemId, Track, UserData};
 use lyre_server::{Account, AudioCache, Client, Credentials, ServerError, Socket};
@@ -13,7 +14,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::outbox::{self, Pending};
+use crate::outbox::{self, Confirmed, Pending};
 use crate::player::{self, Command, Msg, NowPlaying, Parts, Player, SignalPath, View};
 use crate::queue::{Repeat, Row};
 use crate::report;
@@ -38,6 +39,8 @@ pub enum CoreError {
     Server(#[from] ServerError),
     #[error(transparent)]
     Library(#[from] LibraryError),
+    #[error("that track isn't in the list any more")]
+    Gone,
     #[error("Lyrebird's files can't be used: {0}")]
     Files(#[from] std::io::Error),
 }
@@ -126,6 +129,9 @@ pub struct Core {
     session: RwLock<Option<Arc<Session>>>,
     observer: Arc<dyn Observer>,
     runtime: Option<Runtime>,
+    /// Counts what was asked to play, so a slow answer can't replace something
+    /// chosen after it.
+    asked: AtomicU64,
 }
 
 impl Core {
@@ -144,6 +150,7 @@ impl Core {
             session: RwLock::new(None),
             observer,
             runtime: Some(runtime),
+            asked: AtomicU64::new(0),
         })
     }
 
@@ -184,7 +191,13 @@ impl Core {
 
         let mut tasks = Vec::new();
         let outbox = Arc::new(Notify::new());
-        tasks.push(handle.spawn(outbox::run(library.clone(), client.clone(), outbox.clone())));
+        let confirmed = Confirmed::default();
+        tasks.push(handle.spawn(outbox::run(
+            library.clone(),
+            client.clone(),
+            outbox.clone(),
+            confirmed.clone(),
+        )));
 
         let (to_player, player_messages) = mpsc::unbounded_channel();
         let engine = Arc::new(Engine::new(
@@ -195,6 +208,7 @@ impl Core {
                 move |event| drop(to_player.send(Msg::Engine(event)))
             }),
         ));
+        let view = Arc::new(Mutex::new(View::default()));
         let (reports, report_messages) = mpsc::unbounded_channel();
         let reporter = handle.spawn(report::run(
             report_messages,
@@ -202,11 +216,10 @@ impl Core {
             library.clone(),
             outbox.clone(),
             {
-                let engine = engine.clone();
-                move || engine.snapshot().position
+                let (engine, view) = (engine.clone(), view.clone());
+                move || Some(view.lock().snapshot(&engine)?.position)
             },
         ));
-        let view = Arc::new(Mutex::new(View::default()));
         let parts = Parts {
             backend: self.config.backend.clone(),
             library: library.clone(),
@@ -245,9 +258,15 @@ impl Core {
         let sync = Sync {
             client: client.clone(),
             library: library.clone(),
+            cache: cache.clone(),
+            confirmed,
             notify: {
                 let (observer, phase) = (self.observer.clone(), phase.clone());
+                let to_player = to_player.clone();
                 move |note| {
+                    if !matches!(note, sync::Note::Phase(_)) {
+                        let _ = to_player.send(Msg::LibraryChanged);
+                    }
                     observer.event(match note {
                         sync::Note::Phase(now) => {
                             *phase.lock() = now.clone();
@@ -292,6 +311,7 @@ impl Core {
     /// Stops playback, saves the queue and gives the last listen a moment to
     /// be reported. Call before the app quits; not from an async task.
     pub fn close(&self) {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         let Some(session) = self.session.write().take() else {
             return;
         };
@@ -387,6 +407,35 @@ impl Core {
         Ok(done.map_err(std::io::Error::other)??)
     }
 
+    /// Plays everything in `source`, from position `start` on. `track` is what
+    /// the listener saw there; the list may have changed since it was drawn.
+    /// Does nothing if something else was asked for before the list was read.
+    pub async fn play(
+        &self,
+        source: Source,
+        start: usize,
+        track: Option<ItemId>,
+        shuffle: Option<bool>,
+    ) -> Result<()> {
+        let asked = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let tracks = self.resolve(source).await?;
+        let start = match track {
+            Some(track) => (0..tracks.len())
+                .filter(|&i| tracks[i] == track)
+                .min_by_key(|i| i.abs_diff(start))
+                .ok_or(CoreError::Gone)?,
+            None => start,
+        };
+        if self.asked.load(Ordering::Relaxed) != asked {
+            return Ok(());
+        }
+        self.command(Command::Play {
+            tracks,
+            start,
+            shuffle,
+        })
+    }
+
     pub fn command(&self, command: Command) -> Result<()> {
         let _ = self.session()?.player.send(Msg::Command(command));
         Ok(())
@@ -395,8 +444,15 @@ impl Core {
     /// Cheap enough to call for every frame drawn.
     pub fn playback(&self) -> Option<Playback> {
         let session = self.session().ok()?;
-        let snapshot = session.engine.snapshot();
         let view = session.view.lock();
+        let mut snapshot = view.snapshot(&session.engine).unwrap_or_else(|| Snapshot {
+            state: session.engine.snapshot().state,
+            ..Snapshot::default()
+        });
+        if view.play.is_some() && snapshot.state == PlayState::Stopped {
+            // One track is over, and the player hasn't said yet what follows.
+            snapshot.state = PlayState::Buffering;
+        }
         let listed = view.now.as_ref().map_or(Duration::ZERO, |n| {
             Duration::from_millis(n.track.duration_ms)
         });
@@ -449,7 +505,7 @@ impl Core {
     /// None while nothing is playing. Blocking: asks the system for devices.
     pub fn signal_path(&self) -> Option<SignalPath> {
         let session = self.session().ok()?;
-        let snapshot = session.engine.snapshot();
+        let snapshot = session.view.lock().snapshot(&session.engine)?;
         let (source, plan) = (snapshot.source?, snapshot.plan?);
         Some(SignalPath::new(source, plan, self.active_device()))
     }
@@ -474,14 +530,15 @@ impl Core {
     }
 
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
-        settings.save(&self.config.data_dir)?;
         *self.settings.lock() = settings.clone();
         if let Ok(session) = self.session() {
+            let settings = Box::new(settings.clone());
             let _ = session
                 .player
-                .send(Msg::Command(Command::Configure(Box::new(settings))));
+                .send(Msg::Command(Command::Configure(settings)));
         }
-        Ok(())
+        // They work even if they can't be kept.
+        Ok(settings.save(&self.config.data_dir)?)
     }
 
     // The listener's own marks
@@ -503,6 +560,7 @@ impl Core {
             &Pending::Favorite { item, favorite },
         )?;
         library.apply_user_data(&[(item, UserData { favorite, ..user })])?;
+        let _ = session.player.send(Msg::LibraryChanged);
         self.observer.event(Event::UserData);
         Ok(())
     }
