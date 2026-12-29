@@ -1,13 +1,15 @@
 //! The output side of this particular setup: an HDB 630 on a MacBook Pro.
 //!
 //! `route` says what a device is and what it can honestly claim. `dongle`
-//! reads the BTD 700's own report of its radio link. `coreaudio` drives the
-//! device; it is the only module with unsafe code, and exists only on macOS.
+//! decodes the BTD 700's own report of its radio link. `coreaudio` talks to
+//! macOS: the devices, and the dongle's USB interface. It is the only module
+//! with unsafe code, and exists only on macOS.
 
 pub mod dongle;
 pub mod route;
 
-#[cfg(target_os = "macos")]
+// Tests build the parts that don't call macOS everywhere.
+#[cfg(any(target_os = "macos", test))]
 #[allow(unsafe_code)]
 pub mod coreaudio;
 

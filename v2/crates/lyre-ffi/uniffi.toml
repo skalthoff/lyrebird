@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "LyrebirdCore"
+ffi_module_name = "LyrebirdFFI"
+generate_immutable_records = true

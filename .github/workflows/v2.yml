@@ -1,0 +1,85 @@
+name: v2
+
+on:
+  push:
+    branches: [main]
+    paths: ['v2/**', '.github/workflows/v2.yml']
+  pull_request:
+    branches: [main]
+    paths: ['v2/**', '.github/workflows/v2.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: v2-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    working-directory: v2
+
+jobs:
+  core:
+    name: v2 core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.90
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+          key: v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  deny:
+    name: v2 dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: v2/Cargo.toml
+          command: check
+
+  app:
+    name: v2 app
+    # The only image with the macOS 27 SDK. The app needs macOS 27.0, which is
+    # also what this image runs, so its tests can run too.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo xcode-select -s /Applications/Xcode_27.3.app
+      - uses: dtolnay/rust-toolchain@1.90
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+          key: v2-app
+      # The parts that call Core Audio exist only here.
+      - run: cargo clippy -p lyre-output -p lyre-ffi --all-targets --locked -- -D warnings
+      - run: cargo test -p lyre-output -p lyre-engine --locked --no-fail-fast
+      - run: app/Scripts/build-app.sh --release
+        env:
+          LYREBIRD_PORTABLE: 1
+      - run: swift test --package-path app -c release -Xswiftc -enable-testing
+      # A plain upload would drop the executable bit.
+      - run: ditto -c -k --keepParent app/build/Lyrebird.app app/build/Lyrebird.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Lyrebird-v2
+          path: v2/app/build/Lyrebird.zip
+          retention-days: 14

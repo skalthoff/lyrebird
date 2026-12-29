@@ -5,6 +5,10 @@ workspace-level CLAUDE.md one directory up.
 
 ## Repo shape
 
+- `v2/` — the ground-up rewrite, a separate Rust workspace and SwiftUI app that
+  share no code with the rest of this repo. Read `v2/DESIGN.md` before changing
+  it. None of the v1 notes below (hotspots, bindings, `AppModel.swift`) apply
+  there, and its CI is `.github/workflows/v2.yml`.
 - `core/` — Rust library (UniFFI-exposed). All network + state lives here.
   Synchronous API, `parking_lot::Mutex` guards `Inner`. Every FFI call
   serializes through that mutex.

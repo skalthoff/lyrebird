@@ -12,19 +12,20 @@ description = "Queue, sync and playback, joined into one facade"
 workspace = true
 
 [dependencies]
+futures-util.workspace = true
 lyre-engine.workspace = true
 lyre-library.workspace = true
 lyre-model.workspace = true
+lyre-output.workspace = true
 lyre-server.workspace = true
 lyre-signal.workspace = true
-crossbeam-channel.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-wiremock.workspace = true

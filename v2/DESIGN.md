@@ -75,7 +75,7 @@ the headphones; they always run their own processing after that.
 | `lyre-server` | HTTP, the audio cache, the push socket |
 | `lyre-core` | Queue, sync and playback behind one facade |
 | `lyre-ffi` | The Swift interface |
-| `lyre-cli` | The same facade without a window, for tests on Linux |
+| `lyre-bindgen` | Writes the Swift bindings while building |
 | `app/` | The SwiftUI app |
 
 ## Targets

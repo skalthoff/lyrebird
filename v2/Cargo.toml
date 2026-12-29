@@ -34,6 +34,8 @@ thiserror = "2"
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
+uniffi = "0.33"
+uuid = { version = "1", features = ["v4"] }
 
 # Tests
 md-5 = "0.10"
