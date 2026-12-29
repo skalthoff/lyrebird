@@ -1,6 +1,7 @@
 //! Symphonia and libopus behind one interface, with encoder delay and padding
 //! trimmed so that every codec joins cleanly.
 
+mod head;
 mod mp4;
 mod sbr;
 
@@ -22,7 +23,7 @@ use symphonia::core::codecs::audio::{
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_FLAC;
+use symphonia::core::formats::well_known::{FORMAT_ID_AIFF, FORMAT_ID_FLAC, FORMAT_ID_WAVE};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
@@ -118,14 +119,28 @@ impl Decoder {
         if let Some(extension) = extension {
             hint.with_extension(extension);
         }
-        let edits = if source.is_seekable() {
-            let edits = mp4::read_edits(&mut *source)?;
+        let mut head = head::Head::default();
+        let mut edits = Vec::new();
+        if source.is_seekable() {
+            head = head::read_head(&mut *source)?;
+            if let Some(mp3) = head.mp3.take() {
+                source = Box::new(head::Part::new(source, mp3)?);
+                hint = Hint::new();
+                hint.with_extension("mp3");
+            }
+            edits = mp4::read_edits(&mut *source)?;
             source.seek(SeekFrom::Start(0))?;
-            edits
-        } else {
-            Vec::new()
-        };
+        }
+        if edits.iter().any(|edit| edit.is_locked) {
+            return Err(DecodeError::Unsupported("copy-protected".into()));
+        }
         let reader = probe(MediaSourceStream::new(source, STREAM), &hint)?;
+        // Raw samples have nothing to check them by. Whatever comes after a
+        // header in the middle of a file may be anything.
+        let format = reader.format_info().format;
+        if matches!(format, FORMAT_ID_WAVE | FORMAT_ID_AIFF) && !head.is_raw {
+            return Err(DecodeError::Unsupported("unknown format".into()));
+        }
 
         let track = reader
             .default_track(TrackType::Audio)

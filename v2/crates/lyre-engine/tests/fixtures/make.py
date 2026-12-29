@@ -54,6 +54,8 @@ for name, part in halves.items():
 deep = noise(9000, 40000)
 encode("deep.flac", deep, 96000, 3)
 encode("deep.alac.m4a", deep, 96000, 3, "-c:a", "alac")
+FRAGMENTS = "-movflags +empty_moov+default_base_moof -frag_duration 20000".split()
+encode("deep.fragments.mp4", deep, 96000, 3, "-c:a", "flac", *FRAGMENTS)
 
 CUT = 20011
 for rate, codec in ((44100, "mp3"), (44100, "aac"), (48000, "opus")):

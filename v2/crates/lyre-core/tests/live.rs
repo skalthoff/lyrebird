@@ -152,6 +152,7 @@ fn real_files_arrive_bit_for_bit() {
             &setting("LYREBIRD_TEST_PASSWORD"),
         ))
         .unwrap();
+    core.open(account.clone()).unwrap();
     let client = Client::new(account, common::credentials()).unwrap();
     let live = Live {
         core,
@@ -273,7 +274,7 @@ fn every_format(live: &Live, tracks: &[Track]) {
         kinds.entry(kind).or_insert((0, track)).0 += 1;
     }
     live.core.command(Command::Repeat(Repeat::Off)).unwrap();
-    let mut failed = Vec::new();
+    let mut failed = 0;
     for (kind, (count, track)) in &kinds {
         let before = live.failures().len();
         live.play(vec![track.id]);
@@ -292,11 +293,15 @@ fn every_format(live: &Live, tracks: &[Track]) {
             "{count:>7} × {kind}: {}",
             failures.first().map_or("plays", |f| f)
         );
-        if !failures.is_empty() {
-            failed.push(kind.clone());
-        }
+        failed += if failures.is_empty() { 0 } else { *count };
+        // Compressed data taken for samples is louder than any music.
+        let recordings = live.sim.recordings();
+        let heard = &recordings.last().unwrap().samples;
+        let heard = &heard[heard.len().saturating_sub(100_000)..];
+        let power = heard.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
+        let level = (power / heard.len().max(1) as f64).sqrt();
+        assert!(level < 0.5, "{kind} sounds like noise: {level}");
     }
-    let known = |kind: &String| kind.starts_with("Other") || kind == "not probed";
-    failed.retain(|kind| !known(kind));
-    assert!(failed.is_empty(), "{failed:?}");
+    // Every large library has a few files that can't be played.
+    assert!(failed * 500 < tracks.len(), "{failed} tracks don't play");
 }

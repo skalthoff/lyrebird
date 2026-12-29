@@ -7,6 +7,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct Edit {
     pub track: u32,
+    /// Only the shop that sold it can open it.
+    pub is_locked: bool,
     /// Where playback starts, in the track's own ticks.
     from: i64,
     /// How long it lasts and in how many ticks per second.
@@ -24,6 +26,8 @@ impl Edit {
             return (delay as i64, Some((delay + length) as i64));
         }
         let start = frames(self.from);
+        // A file in fragments has none in its header.
+        let coded = coded.filter(|frames| *frames > 0);
         let Some((length, per_second)) = self.length.filter(|(length, _)| *length > 0) else {
             return (start, coded);
         };
@@ -57,6 +61,7 @@ pub(super) fn read_edits<S: Read + Seek + ?Sized>(source: &mut S) -> io::Result<
     let Movie {
         ticks_per_second,
         mut tracks,
+        length,
         gapless,
     } = movie;
     tracks.retain(|t| t.is_audio && t.edit.ticks_per_second > 0);
@@ -66,6 +71,8 @@ pub(super) fn read_edits<S: Read + Seek + ?Sized>(source: &mut S) -> io::Result<
         .map(|t| Edit {
             length: t
                 .length
+                .filter(|length| *length > 0)
+                .or(length)
                 .zip(Some(ticks_per_second).filter(|per_second| *per_second > 0)),
             gapless: gapless.filter(|_| only_one),
             ..t.edit
@@ -77,6 +84,8 @@ pub(super) fn read_edits<S: Read + Seek + ?Sized>(source: &mut S) -> io::Result<
 struct Movie {
     ticks_per_second: u32,
     tracks: Vec<TrackBox>,
+    /// Of a file in fragments, in the movie's ticks.
+    length: Option<u64>,
     gapless: Option<(u64, u64)>,
 }
 
@@ -119,14 +128,14 @@ fn walk<S: Read + Seek>(file: &mut S, end: u64, depth: u32, movie: &mut Movie) -
                 movie.tracks.push(TrackBox::default());
                 walk(file, next, depth + 1, movie)?;
             }
-            b"moov" | b"edts" | b"mdia" | b"udta" | b"ilst" => {
+            b"moov" | b"mvex" | b"edts" | b"mdia" | b"minf" | b"stbl" | b"udta" | b"ilst" => {
                 walk(file, next, depth + 1, movie)?;
             }
             b"meta" => {
                 skip(file, 4)?;
                 walk(file, next, depth + 1, movie)?;
             }
-            b"mvhd" | b"mdhd" | b"tkhd" | b"hdlr" | b"elst" | b"----" => {
+            b"mvhd" | b"mehd" | b"mdhd" | b"tkhd" | b"stsd" | b"hdlr" | b"elst" | b"----" => {
                 let mut data = vec![0; body.min(64 * 1024) as usize];
                 if !fill(file, &mut data)? {
                     return Ok(());
@@ -148,6 +157,11 @@ impl Movie {
         let after_times = if wide { 20 } else { 12 };
         match kind {
             b"mvhd" => self.ticks_per_second = read_u32(data, after_times).unwrap_or(0),
+            b"mehd" => {
+                let short = || read_u32(data, 4).map(u64::from);
+                let long = || Some(u64::from_be_bytes(data.get(4..12)?.try_into().ok()?));
+                self.length = if wide { long() } else { short() };
+            }
             b"----" => self.gapless = self.gapless.or(itunes_gapless(data)),
             _ => {
                 let Some(track) = self.tracks.last_mut() else {
@@ -157,6 +171,10 @@ impl Movie {
                     b"tkhd" => track.edit.track = read_u32(data, after_times).unwrap_or(0),
                     b"mdhd" => {
                         track.edit.ticks_per_second = read_u32(data, after_times).unwrap_or(0);
+                    }
+                    b"stsd" => {
+                        let codec = data.get(12..16).unwrap_or_default();
+                        track.edit.is_locked = matches!(codec, b"drms" | b"aavd" | b"enca");
                     }
                     // The tags after the last track have a handler of their own.
                     b"hdlr" => track.is_audio |= data.get(8..12) == Some(b"soun"),

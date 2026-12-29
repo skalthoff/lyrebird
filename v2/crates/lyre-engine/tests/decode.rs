@@ -113,6 +113,7 @@ fn seeking_lands_on_the_exact_frame() {
         ("made.flac", files::flac(&long, 44_100, 16), 0.0),
         ("deep.flac", fixture("deep.flac"), 0.0),
         ("b.alac.m4a", fixture("b.alac.m4a"), 0.0),
+        ("deep.fragments.mp4", fixture("deep.fragments.mp4"), 0.0),
         ("long.mp3", fixture("long.mp3"), 1e-6),
         ("long.aac.m4a", fixture("long.aac.m4a"), 1e-6),
         ("long.aac", fixture("long.aac"), 1e-6),
@@ -240,6 +241,111 @@ fn more_than_two_channels_fold_down_and_are_not_called_exact() {
         .collect();
     let (left, right, both, none) = ([true, false], [false, true], [true, true], [false, false]);
     assert_eq!(heard, [left, right, both, none, left, right]);
+}
+
+/// Tells a file in fragments how long all of them are together.
+fn with_total(mut file: Vec<u8>, ticks: u32) -> Vec<u8> {
+    let at = |file: &[u8], name: &[u8]| file.windows(4).position(|w| w == name).unwrap();
+    let per_second = at(&file, b"mvhd") + 16;
+    file[per_second..per_second + 4].copy_from_slice(&96_000u32.to_be_bytes());
+    let body = at(&file, b"mvex") + 4;
+    let mut inside = 16u32.to_be_bytes().to_vec();
+    inside.extend(b"mehd\0\0\0\0");
+    inside.extend(ticks.to_be_bytes());
+    file.splice(body..body, inside);
+    for name in [b"mvex", b"moov"] {
+        let size = at(&file, name) - 4;
+        let old = u32::from_be_bytes(file[size..size + 4].try_into().unwrap());
+        file[size..size + 4].copy_from_slice(&(old + 16).to_be_bytes());
+    }
+    file
+}
+
+/// Such a file's own header counts no samples at all.
+#[test]
+fn flac_in_a_fragmented_mp4_plays_whole() {
+    let deep = noise(9_000, 40_000);
+    let plain = fixture("deep.fragments.mp4");
+    let mut decoder = open(plain.clone(), "m4a");
+    assert_eq!(decoder.format().bits, Some(24));
+    assert_eq!(decoder.total_frames(), None);
+    assert!(integers(&rest(&mut decoder), 24) == deep);
+
+    let mut decoder = open(with_total(plain, 9_000), "m4a");
+    assert_eq!(decoder.total_frames(), Some(9_000));
+    assert!(integers(&rest(&mut decoder), 24) == deep);
+}
+
+/// A WAV header around `body`, with a chunk before the format as some have.
+fn riff(tag: u16, body: &[u8], size: u32) -> Vec<u8> {
+    let mut file = b"RIFF\xff\xff\xff\x7fWAVEJUNK\x03\0\0\0abc\0fmt \x10\0\0\0".to_vec();
+    file.extend(tag.to_le_bytes());
+    file.extend([2, 0]);
+    file.extend(44_100u32.to_le_bytes());
+    file.extend(176_400u32.to_le_bytes());
+    file.extend([4, 0, 16, 0]);
+    file.extend(b"data");
+    file.extend(size.to_le_bytes());
+    file.extend(body);
+    file
+}
+
+#[test]
+fn an_mp3_inside_a_wav_file_plays_like_the_mp3() {
+    let mp3 = fixture("long.mp3");
+    let mut bare = open(mp3.clone(), "mp3");
+    let (whole, total) = (rest(&mut bare), bare.total_frames());
+    let size = mp3.len() as u32;
+    let mut followed = riff(0x55, &mp3, size);
+    followed.extend(b"LIST\x04\0\0\0INFO");
+    let mut tagged = b"ID3\x02\0\0\0\0\x01\x02".to_vec();
+    tagged.extend([0; 130]);
+    tagged.extend(riff(0x55, &mp3, 0));
+    for (file, extension) in [(followed, "wav"), (tagged, "mp3")] {
+        let mut decoder = open(file, extension);
+        assert_eq!(decoder.format().bits, None);
+        assert_eq!(decoder.total_frames(), total);
+        assert!(rest(&mut decoder) == whole);
+        assert_eq!(decoder.seek(50_000).unwrap(), 50_000);
+        assert_eq!(rest(&mut decoder).len(), whole.len() - 100_000);
+    }
+}
+
+/// These hold the header of the WAV file they were made from. Believing it
+/// would play the compressed data as samples: noise at full scale.
+#[test]
+fn a_wav_header_in_the_middle_of_another_format_is_not_believed() {
+    let noise: Vec<u8> = (0..200_000u32)
+        .map(|n| (n.wrapping_mul(n) >> 5) as u8)
+        .collect();
+    let wav = riff(1, &noise, noise.len() as u32);
+    let refused = |start: &[u8], extension: &str| {
+        let file = [start, &[0; 26], &wav[..]].concat();
+        match Decoder::open(source(file), Some(extension)) {
+            Err(DecodeError::Unsupported(what)) => what,
+            Err(error) => panic!("{error}"),
+            Ok(_) => panic!("{extension} was played"),
+        }
+    };
+    assert_eq!(refused(b"wvpk\x06\x29\0\0", "wv"), "WavPack");
+    assert_eq!(refused(b"MAC \x96\x0f\0\0", "ape"), "Monkey's Audio");
+    refused(b"a format nobody has heard of", "xyz");
+    refused(b"a format nobody has heard of", "wav");
+    // Where it belongs, also behind a tag, it is.
+    assert_eq!(open(wav.clone(), "wav").format().bits, Some(16));
+    let tagged = [&b"ID3\x03\0\0\0\0\0\x05hello"[..], &wav].concat();
+    assert_eq!(open(tagged, "wav").format().bits, Some(16));
+}
+
+#[test]
+fn a_copy_protected_file_says_so() {
+    let mut file = fixture("a.aac.m4a");
+    let codec = file.windows(4).position(|w| w == b"mp4a").unwrap();
+    file[codec..codec + 4].copy_from_slice(b"drms");
+    match Decoder::open(source(file), Some("m4b")) {
+        Err(DecodeError::Unsupported(what)) => assert_eq!(what, "copy-protected"),
+        _ => panic!("it was opened"),
+    }
 }
 
 #[test]
