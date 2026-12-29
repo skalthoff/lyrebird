@@ -1,6 +1,7 @@
 //! Signals, files and sources shared by the tests.
 #![allow(dead_code)]
 
+pub mod clocked;
 pub mod files;
 pub mod player;
 

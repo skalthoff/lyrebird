@@ -82,6 +82,7 @@ const SPLICE_FADE: Duration = Duration::from_millis(10);
 const NEXT_NEEDED: Duration = Duration::from_secs(20);
 /// While a ramp or a change of strand is under way.
 const POLL: Duration = Duration::from_millis(3);
+const LONGEST_POLL: Duration = Duration::from_millis(100);
 /// A device that stopped asking for audio isn't waited for any longer.
 const HUNG: Duration = Duration::from_secs(1);
 
@@ -118,10 +119,9 @@ pub(crate) struct Worker {
     retuned_until: u64,
     refused: Vec<(DeviceId, DeviceFormat)>,
     kernels: Vec<Arc<Kernel>>,
-    /// The device's progress at the last wake-up, and how often in a row it
-    /// had made none.
+    /// The device's progress at the last wake-up, and when it last made any.
     seen_at: u64,
-    stalls: u32,
+    moved: Instant,
 }
 
 impl Worker {
@@ -158,7 +158,7 @@ impl Worker {
             refused: Vec::new(),
             kernels: Vec::new(),
             seen_at: 0,
-            stalls: 0,
+            moved: Instant::now(),
         }
     }
 
@@ -259,7 +259,7 @@ impl Worker {
     }
 
     fn seek(&mut self, to: Duration) {
-        let Some(track) = self.timeline.current_mut() else {
+        let Some(track) = self.timeline.current_mut().filter(|t| !t.is_over) else {
             return;
         };
         track.feeder.seek(to);
@@ -284,7 +284,7 @@ impl Worker {
         };
         let track = &mut self.timeline.tracks[index];
         // Whether the file opens doesn't depend on a seek made meanwhile.
-        let about_the_file = track.info.is_none();
+        let about_the_file = track.info.is_none() || matches!(feed, Feed::Over(_));
         if serial != track.feeder.serial && !about_the_file {
             return;
         }
@@ -300,6 +300,11 @@ impl Worker {
             Feed::Failed(error) => {
                 track.done = true;
                 track.error = Some(error);
+            }
+            Feed::Over(error) => {
+                track.done = true;
+                track.error = Some(error);
+                track.is_over = true;
             }
         }
         // A start past the end is no reason to give up on the file either.
@@ -322,7 +327,10 @@ impl Worker {
 
     fn configure(&mut self, config: EngineConfig) {
         let old = std::mem::replace(&mut self.config, config);
-        self.refused.clear();
+        let output = |c: &EngineConfig| (c.device.clone(), c.mode, c.exclusive);
+        if output(&old) != output(&self.config) {
+            self.refused.clear();
+        }
         let tone = tone(&self.config);
         if *self.tone != tone {
             self.tone = Arc::new(tone);
@@ -431,11 +439,12 @@ impl Worker {
     }
 
     /// Takes the current track off the timeline, so that it is placed again
-    /// from the same frame on.
+    /// from the frame the listener has got to.
     fn lift_current(&mut self) {
-        let now = self.now();
+        // What a lost device still held was never heard.
+        let heard = self.meter.heard();
         if let Some(track) = self.timeline.current_mut() {
-            track.cue = track.frame_at(now);
+            track.cue = track.frame_at(heard);
         }
         self.timeline.lift_all();
         self.silence();
@@ -606,8 +615,8 @@ impl Worker {
         let Some(track) = self.timeline.current_mut().filter(|t| !t.asked_for_next) else {
             return;
         };
-        let total = track.info.and_then(|info| info.estimate);
-        let left = total.map(|total| total.saturating_sub(track.frame_at(at)));
+        let left = track.length();
+        let left = left.map(|length| length.saturating_sub(track.frame_at(at)));
         if left.is_none_or(|left| left <= frames_in(NEXT_NEEDED, track.rate())) {
             track.asked_for_next = true;
             let after = track.entry;
@@ -628,6 +637,9 @@ impl Worker {
         };
         let error = track.error.take();
         let finished = error.is_none();
+        if started && !track.asked_for_next {
+            self.send(EngineEvent::NextNeeded { after: entry });
+        }
         if let Some(error) = error {
             self.send(EngineEvent::TrackFailed {
                 entry,
@@ -658,8 +670,8 @@ impl Worker {
         self.apply_tone();
         let ran_out = self.want != Want::Stopped && self.timeline.tracks.is_empty();
         if ran_out {
-            // The device closes once it is quiet, see `settle`.
             self.want = Want::Stopped;
+            self.settle();
         }
         // First the new marks, then the audio they are for.
         self.publish();
@@ -681,7 +693,7 @@ impl Worker {
             self.live.retain(|live| live.serial != strand.serial);
         }
         let rate = out.format.sample_rate;
-        let needed = warm_up(rate) + frames_in(SPLICE_AHEAD, rate);
+        let needed = warm_up(&self.tone.eq, rate) + frames_in(SPLICE_AHEAD, rate);
         let heard = self.meter.heard().min(self.meter.at());
         if heard >= self.timeline.begin {
             self.timeline.trim(heard.saturating_sub(needed));
@@ -914,10 +926,7 @@ impl Worker {
                 return;
             }
             let rate = planned.device.sample_rate;
-            let length = track
-                .info
-                .and_then(|info| info.estimate)
-                .unwrap_or(u64::MAX);
+            let length = track.length().unwrap_or(u64::MAX);
             let length = time_of(length.saturating_sub(track.cue), track.rate());
             let wanted = frames_in(track.fade_in.min(length / 2), rate);
             let earliest = place.begin.max(self.now() + frames_in(SPLICE_AHEAD, rate));
@@ -952,7 +961,7 @@ impl Worker {
             self.silence();
             self.adopt_plans();
             self.start_strand(now, 0, fresh, tone);
-        } else if now >= self.retuned_until {
+        } else if now >= self.retuned_until || self.meter.is_starved() {
             let rate = out.format.sample_rate;
             let fade = frames_in(SPLICE_FADE, rate);
             let latest = writer.pos.saturating_sub(fade);
@@ -965,6 +974,8 @@ impl Worker {
                     start = other + 1;
                 }
             }
+            // Every frame before it has to have been written.
+            let start = start.min(writer.pos);
             self.adopt_plans();
             self.start_strand(start, fade as u32, false, tone);
             self.retune = false;
@@ -986,7 +997,7 @@ impl Worker {
             return;
         };
         let rate = out.format.sample_rate;
-        let buffer = frames_in(self.config.buffer.max(HEAD_START), rate);
+        let buffer = buffer(&self.config, writer, rate);
         let ahead = |writer: &Writer| writer.pos.saturating_sub(now);
         // While the tone is about to change, more of the old one is no use.
         let is_low = !self.retune && ahead(writer) < buffer / 4 * 3;
@@ -1104,14 +1115,18 @@ impl Worker {
             return None;
         }
         if !self.wants_sound() {
-            return (!self.is_settled()).then_some(POLL);
+            // Even if it has gone quiet by now, `settle` hasn't seen that.
+            let waits_for_silence = self.want != Want::Playing
+                || out.stale
+                || self.timeline.current().is_some_and(|t| !t.is_empty());
+            return waits_for_silence.then_some(POLL);
         }
         let writer = self.writer.as_ref()?;
         let changing = self.retune || !self.queue.is_empty();
         let rate = out.format.sample_rate;
         let now = self.now();
         let left = writer.pos.saturating_sub(now);
-        let buffer = frames_in(self.config.buffer.max(HEAD_START), rate);
+        let buffer = buffer(&self.config, writer, rate);
 
         let mut frames = Vec::with_capacity(6);
         // Refill at half; if there is nothing to refill with, see it run dry.
@@ -1132,9 +1147,9 @@ impl Worker {
             frames.extend(track.end().map(|end| end.saturating_sub(now) + latency));
         }
         if let Some(track) = self.timeline.current().filter(|t| !t.asked_for_next)
-            && let Some(total) = track.info.and_then(|info| info.estimate)
+            && let Some(length) = track.length()
         {
-            let left = time_of(total.saturating_sub(track.frame_at(now)), track.rate());
+            let left = time_of(length.saturating_sub(track.frame_at(now)), track.rate());
             frames.push(frames_in(left.saturating_sub(NEXT_NEEDED), rate));
         }
         let soonest = frames.into_iter().min().unwrap_or(left);
@@ -1146,14 +1161,20 @@ impl Worker {
         if self.shown == PlayState::Buffering {
             return None;
         }
-        self.stalls = if now == self.seen_at {
-            self.stalls + 1
-        } else {
-            0
-        };
-        self.seen_at = now;
-        Some(wait.max(POLL * (1 << self.stalls.min(7))))
+        if now != self.seen_at {
+            self.seen_at = now;
+            self.moved = Instant::now();
+        }
+        // A device that takes nothing is looked at less and less often.
+        let pause = (self.moved.elapsed() / 2).clamp(POLL, LONGEST_POLL);
+        Some(wait.max(pause))
     }
+}
+
+/// How many frames to keep ahead of the device. A ring made for a shorter
+/// buffer can't hold more than it could before.
+fn buffer(config: &EngineConfig, writer: &Writer, rate: u32) -> u64 {
+    frames_in(config.buffer.max(HEAD_START), rate).min(writer.capacity())
 }
 
 fn tone(config: &EngineConfig) -> Tone {
@@ -1167,3 +1188,6 @@ fn tone(config: &EngineConfig) -> Tone {
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

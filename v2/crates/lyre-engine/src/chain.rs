@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use lyre_signal::dither::Dither;
-use lyre_signal::eq::{EqCurve, Equalizer};
+use lyre_signal::eq::{Band, EqCurve, Equalizer};
 use lyre_signal::gain::Limiter;
 use rtrb::Producer;
 
@@ -27,15 +27,16 @@ impl Tone {
 /// Leaves room for the rounding after the limiter.
 const CEILING_DB: f64 = -0.1;
 
-/// A chain that takes over in the middle of the music first runs over this
-/// much of what came before. By then even a narrow bass filter agrees with one
-/// that never stopped.
-const WARM_UP_SECONDS: f64 = 0.25;
-
 const CHUNK: u64 = 1024;
 
-pub(crate) fn warm_up(rate: u32) -> u64 {
-    (WARM_UP_SECONDS * f64::from(rate)) as u64
+/// A chain that takes over in the middle of the music first runs over this many
+/// frames of what came before, so that it agrees with one that never stopped.
+pub(crate) fn warm_up(eq: &EqCurve, rate: u32) -> u64 {
+    // A filter rings for longer the narrower and lower it is. After 4.8 times
+    // this the rest is 130 dB down, below the last bit of any device.
+    let ringing = |b: &Band| b.q * 10f64.powf(b.gain_db.abs() / 40.0) / b.hz;
+    let slowest = eq.bands.iter().map(ringing).fold(0.0, f64::max);
+    ((4.8 * slowest).clamp(0.25, 2.0) * f64::from(rate)) as u64
 }
 
 struct Master {
@@ -101,6 +102,11 @@ impl Writer {
         }
     }
 
+    /// Frames the ring holds at most.
+    pub fn capacity(&self) -> u64 {
+        self.audio.buffer().capacity() as u64 / 2
+    }
+
     /// Every frame of the timeline before this one may have left its mark.
     pub fn used(&self) -> u64 {
         self.master
@@ -149,7 +155,7 @@ impl Writer {
 
     fn process(&mut self, timeline: &Timeline, stop: u64, ready: u64, bits: u8) -> bool {
         let master = self.master.get_or_insert_with(|| {
-            let start = self.pos.saturating_sub(warm_up(self.rate));
+            let start = self.pos.saturating_sub(warm_up(&self.tone.eq, self.rate));
             Master {
                 eq: (!self.tone.eq.is_flat()).then(|| Equalizer::new(&self.tone.eq, self.rate)),
                 volume: self.tone.volume,

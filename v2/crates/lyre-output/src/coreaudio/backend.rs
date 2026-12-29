@@ -1,8 +1,9 @@
 //! The system's list of devices, and the way to open one.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use lyre_engine::{
     DeviceError, DeviceEvent, DeviceId, DeviceInfo, OutputBackend, OutputStream, Renderer,
 };
@@ -15,6 +16,11 @@ use parking_lot::Mutex;
 
 use super::device::{self, SYSTEM, Stream};
 use super::property::{Listener, Property};
+
+/// How long a new default device waits to be announced. When headphones are
+/// unplugged, the speakers may become the default before the headphones are
+/// gone, and music that follows the default would go on through them.
+const SETTLE: Duration = Duration::from_millis(500);
 
 pub(super) type Callback = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
 
@@ -60,18 +66,27 @@ impl CoreAudio {
 
         let events = Arc::new(Events::default());
         let queue = DispatchQueue::new("lyrebird.output.devices", None);
+        let list_changed = {
+            let events = Arc::clone(&events);
+            move || events.send(&DeviceEvent::ListChanged)
+        };
+        let default_changed = {
+            let (events, later) = (Arc::clone(&events), queue.clone());
+            move || {
+                let events = Arc::clone(&events);
+                let announce = move || events.send(&DeviceEvent::DefaultChanged);
+                let when = DispatchTime::try_from(SETTLE).unwrap_or(DispatchTime::NOW);
+                let _ = later.after(when, announce);
+            }
+        };
         let listeners = [
-            (kAudioHardwarePropertyDevices, DeviceEvent::ListChanged),
-            (
-                kAudioHardwarePropertyDefaultOutputDevice,
-                DeviceEvent::DefaultChanged,
-            ),
+            Property::global(SYSTEM, kAudioHardwarePropertyDevices).listen(&queue, list_changed),
+            Property::global(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice)
+                .listen(&queue, default_changed),
         ]
         .into_iter()
-        .filter_map(|(selector, event)| {
-            let events = Arc::clone(&events);
-            Property::global(SYSTEM, selector)
-                .listen(&queue, move || events.send(&event))
+        .filter_map(|listener| {
+            listener
                 .inspect_err(|error| tracing::warn!(%error, "device changes will go unnoticed"))
                 .ok()
         })

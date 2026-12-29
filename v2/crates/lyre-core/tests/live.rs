@@ -257,6 +257,15 @@ fn bit_exact_albums(live: &Live, tracks: &[Track]) {
     }
 }
 
+/// Compressed data taken for samples: loud, and no sample has anything to do
+/// with the one before it.
+fn is_noise(stereo: &[f32]) -> bool {
+    let left: Vec<f64> = stereo.iter().step_by(2).map(|s| f64::from(*s)).collect();
+    let power = left.iter().map(|s| s * s).sum::<f64>();
+    let alike = left.windows(2).map(|w| w[0] * w[1]).sum::<f64>();
+    power > 0.05 * left.len() as f64 && alike < 0.3 * power
+}
+
 /// Five seconds of one file of each kind in the library.
 fn every_format(live: &Live, tracks: &[Track]) {
     let mut kinds: BTreeMap<String, (usize, &Track)> = BTreeMap::new();
@@ -294,13 +303,10 @@ fn every_format(live: &Live, tracks: &[Track]) {
             failures.first().map_or("plays", |f| f)
         );
         failed += if failures.is_empty() { 0 } else { *count };
-        // Compressed data taken for samples is louder than any music.
         let recordings = live.sim.recordings();
         let heard = &recordings.last().unwrap().samples;
         let heard = &heard[heard.len().saturating_sub(100_000)..];
-        let power = heard.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
-        let level = (power / heard.len().max(1) as f64).sqrt();
-        assert!(level < 0.5, "{kind} sounds like noise: {level}");
+        assert!(!is_noise(heard), "{kind} is noise");
     }
     // Every large library has a few files that can't be played.
     assert!(failed * 500 < tracks.len(), "{failed} tracks don't play");

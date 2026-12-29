@@ -7,6 +7,7 @@ mod sbr;
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 
 use lyre_signal::SourceFormat;
@@ -73,6 +74,12 @@ static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
 /// Undecodable packets in a row before the file counts as damaged. Fewer are
 /// replaced by silence of the same length.
 const MAX_BAD_PACKETS: u32 = 24;
+
+/// Anything else is a damaged header, and buffers are sized by it.
+const RATES: RangeInclusive<u32> = 1_000..=768_000;
+
+/// In frames, from FLAC. A damaged packet may claim to last for hours.
+const LONGEST_PACKET: i64 = 65_535;
 
 /// How many of the first packets are searched for a hidden HE-AAC extension.
 const SBR_PROBE: usize = 8;
@@ -165,8 +172,8 @@ impl Decoder {
         let sample_rate = known
             .sample_rate
             .or(params.sample_rate)
-            .filter(|rate| *rate > 0)
-            .ok_or_else(|| DecodeError::Unsupported("no sample rate given".into()))?;
+            .filter(|rate| RATES.contains(rate))
+            .ok_or_else(|| DecodeError::Unsupported("no sensible sample rate".into()))?;
         let channels = known.channels.clone().or(params.channels.clone());
         let fold = Fold::new(channels.as_ref());
         // Folding channels together leaves nothing that fits a whole number of
@@ -210,7 +217,8 @@ impl Decoder {
         }
         if let Some(first) = decoder.peek()? {
             decoder.origin = first;
-            decoder.cursor = first;
+            // The first packet may be too damaged to be found.
+            decoder.cursor = first.min(start);
         }
         Ok(decoder)
     }
@@ -270,7 +278,7 @@ impl Decoder {
             back = 2 * back + i64::from(self.format.sample_rate) / 2;
         }
         self.codec.reset();
-        self.cursor = self.peek()?.unwrap_or(self.origin);
+        self.cursor = self.peek()?.unwrap_or(self.origin).min(goal);
 
         let mut found = Vec::new();
         let frames = self.decode_some(&mut found)?;
@@ -289,8 +297,8 @@ impl Decoder {
             };
             let at = self.frame_of(packet.pts);
             let gap = at - self.cursor;
-            // Symphonia drops a FLAC frame it can't parse, and an Ogg page can
-            // go missing: silence keeps everything after it in its place.
+            // Symphonia drops a FLAC frame it can't parse. Silence keeps
+            // everything after it in its place.
             if gap > self.jitter() && gap < i64::from(self.format.sample_rate) * 10 {
                 self.scratch.clear();
                 self.scratch.resize(gap as usize * self.fold.width(), 0.0);
@@ -309,17 +317,26 @@ impl Decoder {
                     decoded.copy_to_vec_interleaved(&mut self.scratch);
                     self.bad_packets = 0;
                 }
-                Err(Error::DecodeError(what)) => {
+                Err(Error::ResetRequired) => return Err(Error::ResetRequired.into()),
+                Err(error) => {
+                    let first = self.cursor == self.origin;
                     self.bad_packets += 1;
-                    if self.bad_packets > MAX_BAD_PACKETS {
-                        return Err(DecodeError::Corrupt(what.into()));
+                    if self.bad_packets > MAX_BAD_PACKETS
+                        || first && matches!(error, Error::Unsupported(_))
+                    {
+                        return Err(match error {
+                            // The packet is in memory: it is too short, and
+                            // nothing is wrong with the source.
+                            Error::IoError(e) => DecodeError::Corrupt(e.to_string()),
+                            error => error.into(),
+                        });
                     }
-                    let frames = self.to_frames(packet.block_dur().get() as i64).max(0);
+                    let frames = self.to_frames(packet.block_dur().get() as i64);
+                    let frames = frames.clamp(0, LONGEST_PACKET);
                     self.scratch.clear();
                     self.scratch
                         .resize(frames as usize * self.fold.width(), 0.0);
                 }
-                Err(e) => return Err(e.into()),
             }
             let kept = self.keep(out);
             if kept > 0 {

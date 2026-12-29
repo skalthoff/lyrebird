@@ -381,8 +381,10 @@ impl Renderer {
             return 0;
         }
         let (supply, ended) = self.supply();
+        let frames = out.len() as u64 / 2;
+        let needed = frames + self.ramp();
         if self.waiting {
-            if supply == 0 || supply < self.enough && !ended {
+            if supply == 0 || supply < self.enough.max(needed) && !ended {
                 return 0;
             }
             self.waiting = false;
@@ -390,12 +392,15 @@ impl Renderer {
         if supply == 0 {
             return self.run_out(ended);
         }
-        let frames = out.len() as u64 / 2;
-        let short = !ended && supply < frames + self.ramp();
+        let short = !ended && supply < needed;
         if short && !closing && !self.starving {
             self.meter.underruns.fetch_add(1, Relaxed);
         }
         self.starving = short && !closing;
+        if self.starving && self.level == 0.0 {
+            // After a pause. It is better not to begin than to stop again.
+            return self.run_out(false);
+        }
 
         let mut frames = frames.min(supply);
         if let Some(coming) = self.coming.front()
@@ -541,6 +546,10 @@ impl Renderer {
             if !is_stale(next) && is_start && self.current.is_some() {
                 break;
             }
+            // Sent after `wish` was read. The next block will know about it.
+            if next.epoch.wrapping_sub(wish.epoch).cast_signed() > 0 {
+                break;
+            }
             let Ok(next) = self.control.pop() else {
                 break;
             };
@@ -577,6 +586,13 @@ impl Renderer {
     }
 
     fn change_strand(&mut self) -> bool {
+        // One whose successor is due as well has nothing to add.
+        if self.coming.get(1).is_some_and(|next| next.start <= self.at)
+            && let Some(skipped) = self.coming.pop_front()
+        {
+            self.retire(skipped);
+            return true;
+        }
         let Some(coming) = self.coming.front() else {
             return false;
         };
@@ -585,16 +601,19 @@ impl Renderer {
         };
         let ended = coming.start + coming.ready() >= coming.bounds.end.load(Acquire);
         let is_whole = ended || coming.stored() >= coming.bounds.room();
-        let ready = is_whole || coming.ready() > late + u64::from(coming.fade);
+        // With nothing left in the old one there is nothing to fade out of.
+        let is_dry = self.current.as_ref().is_none_or(|old| old.ready() == 0);
+        let is_change = coming.fade > 0;
+        let fade = if is_dry { 0 } else { coming.fade };
+        let ready = is_whole || coming.ready() > late + u64::from(fade);
         // A crossfade may finish first, but a track starts on its frame.
-        if !ready || self.fading.is_some() && coming.fade > 0 {
+        if !ready || self.fading.is_some() && fade > 0 {
             return false;
         }
         let Some(mut coming) = self.coming.pop_front() else {
             return false;
         };
         coming.skip(late);
-        let fade = coming.fade;
         let old = self.current.replace(coming);
         self.cut_fade_short();
         if let Some(old) = old {
@@ -604,15 +623,23 @@ impl Renderer {
                 self.retire(old);
             }
         }
+        if is_change && fade == 0 {
+            self.hide_jump();
+        }
         true
     }
 
-    /// Goes over to `current` at once; what that leaves as a jump fades away.
+    /// Goes over to `current` at once.
     fn cut_fade_short(&mut self) {
         let Some((old, ..)) = self.fading.take() else {
             return;
         };
         self.retire(old);
+        self.hide_jump();
+    }
+
+    /// Lets the difference between the last frame and the next one fade away.
+    fn hide_jump(&mut self) {
         if !self.waiting
             && let Some(current) = &mut self.current
         {
@@ -677,60 +704,125 @@ mod tests {
         assert!(kept > 0);
     }
 
-    #[test]
-    fn nothing_past_a_fence_is_played_even_if_its_replacement_is_late() {
-        let meter = Arc::new(Meter::default());
-        let wish = Wish {
-            open: true,
-            ..Wish::default()
-        };
-        meter.set_wish(wish);
-        let (mut control, strands) = RingBuffer::new(STRANDS);
-        let (used, _retired) = RingBuffer::new(2 * STRANDS);
-        let (worker, _inbox) = crossbeam_channel::unbounded();
-        let mut renderer = Renderer::new(Arc::clone(&meter), strands, used, worker, 48_000, 1);
-        let mut send = |start, level: f32| {
-            let (mut sink, audio) = RingBuffer::new(4_000);
-            sink.push_entire_slice(&[level; 4_000]).unwrap();
+    /// A renderer at 48 kHz, whose ramps take 240 frames.
+    struct Rig {
+        meter: Arc<Meter>,
+        control: Producer<Strand>,
+        renderer: Renderer,
+        _retired: Consumer<Strand>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let meter = Arc::new(Meter::default());
+            let (control, strands) = RingBuffer::new(STRANDS);
+            let (used, retired) = RingBuffer::new(2 * STRANDS);
+            let (worker, _) = crossbeam_channel::unbounded();
+            let renderer = Renderer::new(Arc::clone(&meter), strands, used, worker, 48_000, 1);
+            let rig = Self {
+                meter,
+                control,
+                renderer,
+                _retired: retired,
+            };
+            rig.wish(0, true);
+            rig
+        }
+
+        fn wish(&self, epoch: u32, open: bool) -> Wish {
+            let turn = u32::from(!open);
+            let wish = Wish { epoch, turn, open };
+            self.meter.set_wish(wish);
+            wish
+        }
+
+        /// `frames` frames of the same value from frame `start` on.
+        fn send(&mut self, start: u64, fade: u32, frames: usize, value: f32) -> Arc<Bounds> {
+            let (mut sink, audio) = RingBuffer::new(8_000);
+            sink.push_entire_slice(&vec![value; 2 * frames]).unwrap();
             let bounds = Arc::new(Bounds::new(start));
             let strand = Strand {
                 serial: start,
-                epoch: 0,
+                epoch: Wish::unpack(self.meter.wish.load(Acquire)).epoch,
                 start,
-                fade: 0,
+                fade,
                 abrupt: true,
                 audio,
                 bounds: Arc::clone(&bounds),
             };
-            assert!(control.push(strand).is_ok());
+            assert!(self.control.push(strand).is_ok());
             bounds
-        };
-        let mut block = [0.0; 200];
-        let old = send(1, 0.5);
-        renderer.render(&mut block);
-        assert_eq!(block, [0.5; 200]);
+        }
 
-        assert!(!old.fence(100, meter.at()));
-        assert!(old.fence(151, meter.at()));
-        renderer.render(&mut block);
+        /// The left channel, played 50 frames at a time.
+        fn play(&mut self, frames: usize) -> Vec<f32> {
+            let mut out = vec![0.0; 2 * frames];
+            for block in out.chunks_mut(100) {
+                self.renderer.render(block);
+            }
+            out.into_iter().step_by(2).collect()
+        }
+    }
+
+    #[test]
+    fn nothing_past_a_fence_is_played_even_if_its_replacement_is_late() {
+        let mut rig = Rig::new();
+        let old = rig.send(1, 0, 2_000, 0.5);
+        assert_eq!(rig.play(100), [0.5; 100]);
+
+        assert!(!old.fence(100, rig.meter.at()));
+        assert!(old.fence(151, rig.meter.at()));
         // It fades out from the start, as the end is nearer than a ramp.
-        assert!(
-            block
-                .windows(3)
-                .all(|s| s[2] < s[0] && s[0] - s[2] < 0.0022)
-        );
-        assert_eq!(meter.at(), 151);
+        let end = rig.play(100);
+        assert!(end.windows(2).all(|s| s[1] < s[0] && s[0] - s[1] < 0.0022));
+        assert_eq!(rig.meter.at(), 151);
 
         // Then the new one starts on its frame.
-        for _ in 0..4 {
-            renderer.render(&mut block);
-        }
-        assert_eq!(block, [0.0; 200]);
-        send(151, 0.25);
-        for _ in 0..4 {
-            renderer.render(&mut block);
-        }
-        assert_eq!(block, [0.25; 200]);
-        assert_eq!(meter.at(), 151 + 400);
+        assert_eq!(rig.play(400)[300..], [0.0; 100]);
+        rig.send(151, 0, 2_000, 0.25);
+        assert_eq!(rig.play(400)[300..], [0.25; 100]);
+        assert_eq!(rig.meter.at(), 151 + 400);
+    }
+
+    #[test]
+    fn audio_sent_while_a_block_is_under_way_is_kept_for_the_next_one() {
+        let mut rig = Rig::new();
+        // The callback has read the wish; then the worker starts afresh.
+        let before = rig.wish(0, true);
+        rig.wish(1, true);
+        rig.send(1, 0, 2_000, 0.5);
+        assert_eq!(rig.renderer.pass(&mut [0.0; 100], before), 0);
+        assert_eq!(rig.play(100), [0.5; 100]);
+    }
+
+    #[test]
+    fn a_change_of_tone_that_comes_too_late_for_its_crossfade_is_still_made() {
+        let mut rig = Rig::new();
+        // The first change has too little for its crossfade, and what it has
+        // ends with the old audio. The second one goes on from there.
+        rig.send(1, 0, 1_000, 0.5);
+        rig.send(901, 480, 100, 0.4);
+        rig.send(951, 480, 3_000, 0.25);
+        let out = rig.play(2_000);
+        assert!(out.windows(2).all(|s| (s[1] - s[0]).abs() < 0.0015));
+        assert_eq!(out[..900], [0.5; 900]);
+        assert_eq!(out[1_500..], [0.25; 500]);
+    }
+
+    #[test]
+    fn a_pause_with_little_left_goes_on_only_when_there_is_more() {
+        let mut rig = Rig::new();
+        rig.send(1, 0, 600, 0.5);
+        rig.play(100);
+        rig.wish(0, false);
+        // Less than a ramp is left after this one.
+        assert_eq!(rig.play(400)[300..], [0.0; 100]);
+        rig.wish(0, true);
+        assert_eq!(rig.play(100), [0.0; 100]);
+        assert!(rig.meter.is_starved());
+        rig.send(341, 0, 2_000, 0.5);
+        let out = rig.play(400);
+        assert!(out[0] < 0.0022 && out.windows(2).all(|s| s[1] - s[0] < 0.0022));
+        assert_eq!(out[300..], [0.5; 100]);
     }
 }

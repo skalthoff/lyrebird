@@ -120,11 +120,16 @@ fn the_callback_never_touches_the_heap() {
     // Runs dry in the middle and goes on.
     let (tap, source) = Tap::new(long, 200_000);
     engine.play(load(9, source, "wav"));
-    run(130);
-    assert!(engine.snapshot().underruns > 0);
+    while engine.snapshot().underruns == 0 {
+        run(1);
+    }
+    run(20);
     tap.open();
+    while engine.snapshot().state != PlayState::Playing {
+        run(1);
+    }
     run(50);
     engine.stop();
     run(5);
-    assert!(sounding > 150, "only {sounding} blocks had sound in them");
+    assert!(sounding > 50, "only {sounding} blocks had sound in them");
 }

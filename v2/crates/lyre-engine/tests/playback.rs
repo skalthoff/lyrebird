@@ -253,13 +253,22 @@ fn a_track_that_began_can_no_longer_be_replaced() {
 }
 
 /// Replacing the next track goes back over samples that were finished before.
-/// The result has to be what comes out when nothing was ever replaced.
+/// The result has to be what comes out when nothing was ever replaced, even
+/// with a filter that rings on for a second.
 #[test]
 fn replacing_the_next_track_leaves_no_trace_in_the_chain() {
-    let [one, two, three] = [1, 2, 3].map(|seed| noise(22_050 + seed, 2_000 * seed as i32));
+    let one = noise(55_000, 2_000);
+    let [two, three] = [2, 3].map(|seed| noise(15_000 + seed, 2_000 * seed as i32));
+    let mut eq = loud_bass();
+    eq.bands.push(Band {
+        kind: BandKind::Peak,
+        hz: 30.0,
+        gain_db: 6.0,
+        q: 5.0,
+    });
     let config = EngineConfig {
-        mode: OutputMode::Fixed(96_000),
-        eq: loud_bass(),
+        mode: OutputMode::Fixed(48_000),
+        eq,
         ..EngineConfig::default()
     };
     let replaced = with_buffered_next(config.clone(), &one, &two);

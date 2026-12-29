@@ -32,6 +32,8 @@ pub(crate) enum Feed {
     Samples(Vec<f64>),
     End,
     Failed(DecodeError),
+    /// Nothing more will come, not even after a seek.
+    Over(DecodeError),
 }
 
 /// A feed with its origin, so that what was sent before a seek or by a dropped
@@ -76,7 +78,7 @@ impl Feeder {
         };
         let task = move || {
             if let Err(error) = run(source, extension.as_deref(), start, &inbox, &mut outlet) {
-                outlet.put(Feed::Failed(error));
+                outlet.put(Feed::Over(error));
             }
             outlet.is_over = true;
         };
@@ -134,7 +136,7 @@ impl Drop for Outlet {
     /// waiting for ever.
     fn drop(&mut self) {
         if !self.is_over {
-            self.put(Feed::Failed(DecodeError::Corrupt(
+            self.put(Feed::Over(DecodeError::Corrupt(
                 "the decoder gave up on it".into(),
             )));
         }
@@ -190,7 +192,11 @@ fn run(
                     at = frame;
                     outlet.put(Feed::Landed(frame));
                 }
-                Err(error) => outlet.put(Feed::Failed(error)),
+                Err(error) => {
+                    // The decoder may have stopped anywhere.
+                    at = u64::MAX;
+                    outlet.put(Feed::Failed(error));
+                }
             }
             continue;
         }
@@ -227,4 +233,77 @@ pub(crate) fn time_of(frames: u64, rate: u32) -> Duration {
     let rate = u64::from(rate.max(1));
     let rest = (frames % rate) * 1_000_000_000 / rate;
     Duration::new(frames / rate, rest as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+    use super::*;
+
+    /// Fails the first read past the middle.
+    struct Flaky {
+        bytes: Cursor<Vec<u8>>,
+        failed: bool,
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let is_late = self.bytes.position() > self.bytes.get_ref().len() as u64 / 2;
+            if is_late && !std::mem::replace(&mut self.failed, true) {
+                return Err(io::Error::other("the connection dropped"));
+            }
+            self.bytes.read(buffer)
+        }
+    }
+
+    impl Seek for Flaky {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(to)
+        }
+    }
+
+    impl MediaSource for Flaky {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.bytes.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_seek_after_a_failed_one_starts_from_the_right_place() {
+        const FRAMES: u32 = 400_000;
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        bytes[4..8].copy_from_slice(&(36 + 4 * FRAMES).to_le_bytes());
+        bytes.extend(
+            [44_100, 4 * 44_100, 0x10_0004]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        bytes.extend(b"data");
+        bytes.extend((4 * FRAMES).to_le_bytes());
+        // Every frame holds its own number.
+        bytes.extend((0..FRAMES).flat_map(u32::to_le_bytes));
+        let source = Flaky {
+            bytes: Cursor::new(bytes),
+            failed: false,
+        };
+        let (send, fed) = crossbeam_channel::unbounded();
+        let start = Duration::from_secs(8);
+        let send = move |fed| drop(send.send(fed));
+        let mut feeder = Feeder::new(1, Box::new(source), None, start, send);
+        let next = || fed.recv_timeout(Duration::from_secs(5)).unwrap().feed;
+        while !matches!(next(), Feed::Failed(_)) {}
+
+        feeder.seek(Duration::ZERO);
+        feeder.allow(1_000, 1);
+        assert!(matches!(next(), Feed::Landed(0)));
+        let Feed::Samples(samples) = next() else {
+            panic!("no samples");
+        };
+        assert_eq!(samples[..4], [0.0, 0.0, 1.0 / 32_768.0, 0.0]);
+    }
 }

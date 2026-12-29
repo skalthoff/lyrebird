@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{files, fixture, noise, source, tones};
+use common::{files, fixture, full_scale, noise, source, tones};
 use lyre_engine::decode::{DecodeError, Decoder};
 use md5::{Digest, Md5};
 
@@ -337,6 +337,27 @@ fn a_wav_header_in_the_middle_of_another_format_is_not_believed() {
     assert_eq!(open(tagged, "wav").format().bits, Some(16));
 }
 
+/// Buffers are sized by the rate and by how long a packet says it is.
+#[test]
+fn a_damaged_header_cannot_ask_for_gigabytes() {
+    let mut fast = files::wav(&common::full_scale(1_000, 16, 1), 44_100, 16);
+    fast[24..28].copy_from_slice(&80_000_000u32.to_le_bytes());
+    let opened = Decoder::open(source(fast), Some("wav"));
+    assert!(matches!(opened, Err(DecodeError::Unsupported(_))));
+
+    let mut long = fixture("a.alac.m4a");
+    let times = long.windows(4).position(|w| w == b"stts").unwrap();
+    // The first run's packets last this long.
+    long[times + 16..times + 20].copy_from_slice(&0x7fff_ffffu32.to_be_bytes());
+    let data = long.windows(4).position(|w| w == b"mdat").unwrap();
+    // A pair of channels whose reserved bits aren't zero: undecodable.
+    long[data + 4..data + 8].copy_from_slice(&[0x20, 0xff, 0xff, 0xff]);
+    let mut decoder = Decoder::open(source(long), Some("m4a")).unwrap();
+    let mut out = Vec::new();
+    assert!(decoder.next(&mut out).unwrap() > 0);
+    assert!(out.capacity() < 1 << 20, "{}", out.capacity());
+}
+
 #[test]
 fn a_copy_protected_file_says_so() {
     let mut file = fixture("a.aac.m4a");
@@ -363,4 +384,32 @@ fn a_file_that_is_no_audio_or_cut_short_is_an_error() {
         Ok(())
     });
     assert!(failed.is_err());
+}
+
+/// Damage may cost the packets it is in, and nothing else may move.
+#[test]
+fn damage_is_replaced_by_silence_of_the_same_length() {
+    let samples = full_scale(40_000, 16, 1);
+    let bytes = files::flac(&samples, 44_100, 16);
+    let clean = rest(&mut open(bytes.clone(), "flac"));
+    // In the first block of 4096 frames, and in one from the middle.
+    for (at, block) in [(1_000, 0), (bytes.len() / 2, 4)] {
+        let mut bytes = bytes.clone();
+        bytes[at] ^= 0x55;
+        let mut expected = clean.clone();
+        expected[2 * 4096 * block..][..2 * 4096].fill(0.0);
+        assert!(rest(&mut open(bytes, "flac")) == expected, "block {block}");
+    }
+
+    for name in ["long.aac.m4a", "b.alac.m4a"] {
+        let (bytes, clean) = (fixture(name), decode(name));
+        for at in (bytes.len() / 4..bytes.len() / 2).step_by(97) {
+            let mut bytes = bytes.clone();
+            bytes[at..at + 6].iter_mut().for_each(|b| *b ^= 0x5A);
+            let got = rest(&mut open(bytes, "m4a"));
+            assert_eq!(got.len(), clean.len(), "{name}, byte {at}");
+            let last = clean.len() * 3 / 4;
+            assert!(got[last..] == clean[last..], "{name}, byte {at}");
+        }
+    }
 }

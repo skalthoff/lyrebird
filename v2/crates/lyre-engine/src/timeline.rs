@@ -33,6 +33,8 @@ pub(crate) struct Track {
     /// No more samples will come.
     pub done: bool,
     pub error: Option<DecodeError>,
+    /// Its decoder is gone, so a seek would never be answered.
+    pub is_over: bool,
     pub plan: Option<OutputPlan>,
     pub place: Option<Place>,
     /// Its first frame reached the device and `Started` was sent.
@@ -105,6 +107,7 @@ impl Track {
             base: 0,
             done: false,
             error: None,
+            is_over: false,
             plan: None,
             place: None,
             started: false,
@@ -133,6 +136,14 @@ impl Track {
     /// The file's frame after the last one decoded.
     pub fn decoded(&self) -> u64 {
         self.base + self.samples.len() as u64 / 2
+    }
+
+    /// Its length in frames: what the file said, until the end is known.
+    pub fn length(&self) -> Option<u64> {
+        if self.done {
+            return Some(self.decoded());
+        }
+        self.info?.estimate
     }
 
     pub fn is_decoding(&self) -> bool {

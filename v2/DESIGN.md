@@ -38,8 +38,10 @@ because that part can then be tested sample by sample on Linux with a simulated
 device. Swift does windows, media keys and the Keychain. The two meet in one
 narrow, asynchronous interface that is never called from the audio thread.
 
-**Only original files.** There is no bitrate setting. A file the engine can't
-decode fails visibly, and the next one plays. After a few failures in a row
+**Only original files.** There is no bitrate setting. The engine plays FLAC,
+ALAC, WAV, AIFF, MP3, AAC, Vorbis and Opus. It doesn't play Monkey's Audio,
+WavPack, Windows Media, HE-AAC or copy-protected files. Those fail with the
+reason, and the next track plays. After a few failures in a row
 playback stops. When the connection is what failed, it stays on the track, ready
 to go on.
 
@@ -112,6 +114,7 @@ the headphones; they always run their own processing after that.
 None of this can be checked on a build server:
 
 - the format list of this HDB 630, its rate switching, and exclusive mode;
+- that unplugging the headphones pauses, and never moves to the speakers;
 - whether 24-bit samples survive the system's conversion to integers;
 - the dongle's status reports on its current firmware;
 - energy use.

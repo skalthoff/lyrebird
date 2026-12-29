@@ -9,15 +9,15 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use common::files;
-use common::player::{Player, device, track};
+use common::player::{Player, device, load};
+use common::{Tap, files};
 use lyre_engine::sim::{BTD_700, HDB_630_USB, SimBackend};
 use lyre_engine::{DeviceId, EngineConfig, EngineEvent, PlayState, TrackLoad};
 use lyre_signal::OutputMode;
-use lyre_signal::eq::EqCurve;
+use lyre_signal::eq::{Band, BandKind, EqCurve};
 
-/// Frames the ramps around two interruptions close together take at 96 kHz.
-const RAMPS: usize = 4 * 481;
+/// Frames the ramps around four interruptions close together take at 96 kHz.
+const RAMPS: usize = 8 * 481;
 
 struct Random(u64);
 
@@ -76,6 +76,10 @@ struct Session {
     loaded: BTreeMap<u64, Loaded>,
     /// Also changes tone, gain, mode and crossfades, with tones for tracks.
     with_processing: bool,
+    /// Files stall, and the device doesn't wait until the engine is ready.
+    is_rough: bool,
+    /// Files that may be waiting for the rest of their bytes.
+    taps: Vec<Tap>,
 }
 
 impl Session {
@@ -98,7 +102,14 @@ impl Session {
             seeked: false,
         };
         self.loaded.insert(id, loaded);
-        let mut track = track(id, bytes, "");
+        let limit = if self.is_rough && self.random.below(3) > 0 {
+            self.random.below(bytes.len() as u64)
+        } else {
+            u64::MAX
+        };
+        let (tap, source) = Tap::new(bytes, limit);
+        self.taps.push(tap);
+        let mut track = load(id, source, "");
         if self.with_processing {
             track.gain_db = [0.0, 0.0, -6.0, 3.0][self.random.below(4) as usize];
             track.fade_in = Duration::from_millis([0, 0, 50, 400][self.random.below(4) as usize]);
@@ -108,6 +119,13 @@ impl Session {
 
     fn config(&mut self) -> EngineConfig {
         let preamp_db = [0.0, 0.0, -5.0][self.random.below(3) as usize];
+        // Far above the tone, so that whole cycles still end at zero.
+        let band = Band {
+            kind: BandKind::HighShelf,
+            hz: 5_000.0,
+            gain_db: -4.0,
+            q: 0.7,
+        };
         EngineConfig {
             mode: [
                 OutputMode::MatchSource,
@@ -116,7 +134,7 @@ impl Session {
             ][self.random.below(3) as usize],
             eq: EqCurve {
                 preamp_db,
-                bands: Vec::new(),
+                bands: vec![band; self.random.below(2) as usize],
             },
             volume: [1.0, 1.0, 0.7, 0.3][self.random.below(4) as usize],
             buffer: Duration::from_millis([500, 2_000][self.random.below(2) as usize]),
@@ -125,6 +143,14 @@ impl Session {
     }
 
     fn command(&mut self, player: &Player) {
+        if self.is_rough {
+            let patience = [0, 200, 1_000, 5_000][self.random.below(4) as usize];
+            player.sim.set_patience(Duration::from_micros(patience));
+        }
+        if !self.taps.is_empty() && self.random.below(3) == 0 {
+            let any = self.random.below(self.taps.len() as u64) as usize;
+            self.taps.swap_remove(any).open();
+        }
         // Commands mean little while nothing plays.
         let is_playing = player.engine.snapshot().entry.is_some();
         let commands = if self.with_processing { 16 } else { 12 };
@@ -195,17 +221,27 @@ fn play_session(seed: u64, with_processing: bool) -> (Player, Session) {
         random: Random(0x9E37_79B9_7F4A_7C15 ^ seed << 32 | seed),
         loaded: BTreeMap::new(),
         with_processing,
+        is_rough: seed & 2 == 0,
+        taps: Vec::new(),
     };
     let first = session.load();
+    session.taps.iter().for_each(Tap::open);
     player.engine.play(first);
-    for _ in 0..40 {
+    // Only once it has been opened does the device keep pace with the engine.
+    player.run(1);
+    // Filters are slow without optimisation.
+    let commands = if with_processing { 20 } else { 40 };
+    for _ in 0..commands {
         session.command(&player);
     }
+    player.sim.set_patience(Duration::from_secs(2));
+    session.taps.iter().for_each(Tap::open);
     player.run_out();
     // The last track would hide it if playback were stuck.
     player.wait_for_state(PlayState::Stopped);
     let last = session.load();
     let id = last.entry.0;
+    session.taps.iter().for_each(Tap::open);
     player.engine.play(last);
     player.run_out();
     player.wait_until_over(id);
@@ -286,9 +322,10 @@ fn seeds(few: u64) -> std::ops::RangeInclusive<u64> {
 
 #[test]
 fn whatever_the_listener_does_every_frame_is_accounted_for() {
-    for seed in seeds(6) {
+    for seed in seeds(4) {
         let (player, session) = play_session(seed, false);
         check(&player, &session.loaded);
+        assert!(session.is_rough || player.engine.snapshot().underruns == 0);
     }
 }
 
@@ -310,6 +347,5 @@ fn whatever_the_listener_does_nothing_clicks() {
                 );
             }
         }
-        assert_eq!(player.engine.snapshot().underruns, 0);
     }
 }

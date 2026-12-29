@@ -77,7 +77,8 @@ fn mp3_inside(source: &mut dyn MediaSource, mut at: u64) -> io::Result<Option<Ra
     const MP3: u16 = 0x55;
     let end = source.seek(SeekFrom::End(0))?;
     let mut is_mp3 = false;
-    loop {
+    // A sound file has a handful of chunks before its samples.
+    for _ in 0..64 {
         let mut head = [0; 10];
         source.seek(SeekFrom::Start(at))?;
         if !fill(source, &mut head)? {
@@ -99,6 +100,7 @@ fn mp3_inside(source: &mut dyn MediaSource, mut at: u64) -> io::Result<Option<Ra
         }
         at = body + size + size % 2;
     }
+    Ok(None)
 }
 
 /// False at the end of the file.

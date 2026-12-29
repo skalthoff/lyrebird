@@ -326,6 +326,36 @@ fn a_stalled_source_buffers_and_goes_on_cleanly() {
 }
 
 #[test]
+fn new_volumes_during_a_stall_do_not_keep_the_rest_from_playing() {
+    // Quiet enough to leave the limiter alone.
+    let samples = full_scale(200_000, 14, 1);
+    let (tap, source) = Tap::new(files::wav(&samples, CD, 16), 150_000);
+    let at_volume = |volume| EngineConfig {
+        volume,
+        ..EngineConfig::default()
+    };
+    let player = Player::new(BTD_700, at_volume(0.5));
+    player.sim.set_patience(Duration::from_millis(100));
+    player.engine.play(load(1, source, "wav"));
+    player.run(100 * BLOCK);
+    player.wait_for_state(PlayState::Buffering);
+    for volume in [0.6, 0.7, 0.8] {
+        player.engine.configure(at_volume(volume));
+        player.run(BLOCK);
+    }
+    tap.open();
+    player.sim.set_patience(Duration::from_secs(2));
+    player.run_out();
+    player.wait_for(|e| matches!(e, EngineEvent::Idle { .. }));
+    let heard = player.recording().samples;
+    let end = heard.iter().rposition(|s| *s != 0.0).unwrap() + 1;
+    let expected = samples[400_000 - 20_000..].iter();
+    let expected = expected.map(|s| *s as f32 / 32_768.0 * 0.8);
+    let off = heard[end - 20_000..end].iter().zip(expected);
+    assert!(off.fold(0.0, |most, (a, b)| (a - b).abs().max(most)) < 1e-6);
+}
+
+#[test]
 fn a_source_that_breaks_plays_what_it_had_and_reports_it() {
     let [one, two] = [1, 2].map(|seed| full_scale(60_000, 16, seed));
     let (tap, source) = Tap::new(files::wav(&one, CD, 16), 150_000);
@@ -423,13 +453,18 @@ fn id(name: &str) -> DeviceId {
 #[test]
 fn a_lost_device_pauses_and_never_moves_the_music_by_itself() {
     let samples = full_scale(40_000, 16, 1);
+    // What the lost device still held was never heard.
+    const LATENCY: usize = 1_000;
+    let left_at = 10 * BLOCK - LATENCY;
     // Following the default, and set to this device.
     for chosen in [None, Some(id("headphones"))] {
         let config = EngineConfig {
             device: chosen.clone(),
             ..EngineConfig::default()
         };
-        let player = Player::with(two_devices(), config);
+        let sim = two_devices();
+        sim.set_latency(LATENCY as u32);
+        let player = Player::with(sim, config);
         player.engine.play(cd(1, &samples));
         player.run(10 * BLOCK);
         player.sim.unplug(&id("headphones"));
@@ -442,7 +477,7 @@ fn a_lost_device_pauses_and_never_moves_the_music_by_itself() {
         assert_eq!(player.recordings().len(), 1);
         let shown = player.engine.snapshot();
         assert_eq!(shown.state, PlayState::Paused);
-        assert_eq!(shown.position, frames(10 * BLOCK as u64, CD));
+        assert_eq!(shown.position, frames(left_at as u64, CD));
 
         player.engine.resume();
         if chosen.is_some() {
@@ -472,7 +507,7 @@ fn a_lost_device_pauses_and_never_moves_the_music_by_itself() {
         let exact = stretches(&sounding(&recordings[1]), &samples);
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].end, 40_000);
-        assert!(exact[0].start.abs_diff(10 * BLOCK + RAMP) < 10, "{exact:?}");
+        assert!(exact[0].start.abs_diff(left_at + RAMP) < 10, "{exact:?}");
     }
 }
 
@@ -668,18 +703,36 @@ fn the_next_track_is_asked_for_once_20_seconds_before_the_end() {
         bits: 16,
     }];
     let samples = full_scale(25 * 8_000, 16, 1);
-    let player = Player::new(&slow, EngineConfig::default());
-    player
-        .engine
-        .play(track(1, files::wav(&samples, 8_000, 16), "wav"));
-    player.run(4 * 8_000);
-    std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(player.story(), "S1");
-    player.run(2 * 8_000);
-    player.wait_for(|e| matches!(e, EngineEvent::NextNeeded { .. }));
+    for skip_the_rest in [false, true] {
+        let player = Player::new(&slow, EngineConfig::default());
+        player
+            .engine
+            .play(track(1, files::wav(&samples, 8_000, 16), "wav"));
+        player.run(4 * 8_000);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(player.story(), "S1");
+        if skip_the_rest {
+            player.engine.seek(Duration::from_secs(25));
+        } else {
+            player.run(2 * 8_000);
+            player.wait_for(|e| matches!(e, EngineEvent::NextNeeded { .. }));
+        }
+        player.run_out();
+        player.wait_for(|e| matches!(e, EngineEvent::Idle { .. }));
+        assert_eq!(player.story(), "S1 N1 E1 I");
+    }
+}
+
+#[test]
+fn a_file_shorter_than_it_says_still_asks_for_the_next_track() {
+    let mut bytes = files::flac(&full_scale(60_000, 16, 1), CD, 16);
+    // The header promises a minute: 36 bits from the middle of byte 21 on.
+    bytes[22..26].copy_from_slice(&(60 * CD).to_be_bytes());
+    let player = Player::new(HDB_630_USB, EngineConfig::default());
+    player.engine.play(track(1, bytes, "flac"));
     player.run_out();
     player.wait_for(|e| matches!(e, EngineEvent::Idle { .. }));
-    assert_eq!(player.story(), "S1 N1 E1 I");
+    assert_eq!(player.story(), "S1 N1 F1 X1 I");
 }
 
 #[test]

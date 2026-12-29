@@ -61,8 +61,12 @@ impl From<&StreamFormat> for AudioStreamBasicDescription {
     }
 }
 
-/// None for a device that has no output.
+/// None for a device that has no output, or that was just unplugged and is
+/// still listed.
 pub(super) fn describe(device: AudioObjectID) -> Result<Option<DeviceInfo>, DeviceError> {
+    if Property::global(device, kAudioDevicePropertyDeviceIsAlive).get::<u32>()? == 0 {
+        return Ok(None);
+    }
     let Some(stream) = output_stream(device)? else {
         return Ok(None);
     };
