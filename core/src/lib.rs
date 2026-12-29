@@ -97,7 +97,8 @@ pub struct LyrebirdCore {
     /// and collectively overshoot. Held only around the cheap plan/commit
     /// critical sections, never across the byte stream. See `downloads::fetch`.
     download_budget_lock: Arc<tokio::sync::Mutex<()>>,
-    /// `true` while a background library revalidation (#431) is running.
+    /// `true` while a background library revalidation (#431) is running;
+    /// already `false` again when its terminal observer callback fires.
     /// Guards [`Self::revalidate_library`] against overlapping syncs; shared
     /// (not behind `Inner`) so the spawned task can clear it without taking
     /// the FFI mutex.
@@ -841,13 +842,20 @@ impl LyrebirdCore {
 
         let guard = InFlightGuard(Arc::clone(&self.library_sync_in_flight));
         self.runtime.spawn(async move {
-            let _guard = guard;
             let ctx = library_cache::SyncContext {
                 client,
                 db,
                 user_id,
             };
-            library_cache::run_sync(&ctx, observer.as_ref()).await;
+            let outcome = library_cache::run_sync(&ctx, observer.as_ref()).await;
+            // Release the flag *before* the terminal callback: the sync is
+            // over, and an observer that starts the next revalidation from
+            // (or in response to) that callback must not be refused.
+            drop(guard);
+            match outcome {
+                Ok(summary) => observer.sync_completed(summary),
+                Err(message) => observer.sync_failed(message),
+            }
         });
         true
     }
