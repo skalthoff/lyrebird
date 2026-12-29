@@ -1,0 +1,32 @@
+[package]
+name = "lyre-output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Output devices: Core Audio, the HDB 630 routes and the BTD 700 dongle"
+
+[lints]
+workspace = true
+
+[dependencies]
+# By path, because an inherited dependency can't turn default features off.
+# Only the device traits are used here, so the bundled C decoder isn't built.
+lyre-engine = { path = "../lyre-engine", default-features = false }
+lyre-signal.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "block2", "objc2"] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "block2", "dispatch2", "objc2", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes", "bitflags"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDate", "CFDictionary", "CFNumber", "CFRunLoop", "CFString", "block2"] }
+objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "hid"] }
+parking_lot.workspace = true
+
+# Lets the callback's tests run on any platform.
+[dev-dependencies]
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes", "bitflags"] }

@@ -1,0 +1,15 @@
+[package]
+name = "lyre-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Writes the Swift bindings. A build tool, not part of the app"
+
+[lints]
+workspace = true
+
+[dependencies]
+uniffi = { workspace = true, features = ["cli"] }

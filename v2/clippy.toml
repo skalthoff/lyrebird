@@ -1,0 +1,2 @@
+# A failed unwrap is how a test reports a surprise.
+allow-unwrap-in-tests = true

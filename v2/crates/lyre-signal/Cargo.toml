@@ -1,0 +1,17 @@
+[package]
+name = "lyre-signal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Output planning and signal processing; pure, no I/O"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+allocation-counter = "0.8.1"

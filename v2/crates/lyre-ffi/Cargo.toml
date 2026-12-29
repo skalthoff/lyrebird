@@ -1,0 +1,39 @@
+[package]
+name = "lyre-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The interface the Swift app calls"
+
+[lib]
+name = "lyrebird"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[lints.rust]
+# UniFFI's generated scaffolding is unsafe code.
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
+[dependencies]
+lyre-core.workspace = true
+lyre-engine.workspace = true
+lyre-library.workspace = true
+lyre-model.workspace = true
+lyre-output.workspace = true
+lyre-server.workspace = true
+lyre-signal.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tracing-oslog = "0.3"
+tracing-subscriber = "0.3"

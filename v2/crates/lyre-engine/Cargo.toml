@@ -1,0 +1,31 @@
+[package]
+name = "lyre-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Decoding, resampling and the gapless playback timeline"
+
+[lints]
+workspace = true
+
+[features]
+default = ["opus"]
+# Builds libopus from C. Without it the crate needs no C compiler, so it can be
+# checked for macOS from Linux.
+opus = ["dep:symphonia-adapter-libopus"]
+
+[dependencies]
+lyre-signal.workspace = true
+crossbeam-channel.workspace = true
+rtrb.workspace = true
+symphonia.workspace = true
+symphonia-adapter-libopus = { workspace = true, optional = true }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+allocation-counter = "0.8.1"
+md-5.workspace = true

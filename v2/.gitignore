@@ -1,0 +1,5 @@
+/target
+/app/.build
+/app/build
+# Written by app/Scripts/build-core.sh
+/app/Sources/LyrebirdCore/LyrebirdCore.swift
