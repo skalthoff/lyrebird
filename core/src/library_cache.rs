@@ -321,9 +321,16 @@ fn ensure_user_unchanged(ctx: &SyncContext) -> Result<()> {
 /// Run one full revalidation pass. Phases run sequentially (albums →
 /// artists → tracks) with independent error handling, so one flaky endpoint
 /// doesn't sink the others; per-entity checkpoints only advance when their
-/// phase succeeds. Terminates with exactly one `sync_completed` /
-/// `sync_failed` callback.
-pub(crate) async fn run_sync(ctx: &SyncContext, observer: &dyn LibrarySyncObserver) {
+/// phase succeeds.
+///
+/// Streams the `*_changed` callbacks itself but *returns* the outcome rather
+/// than delivering it: the caller must release the in-flight flag before
+/// invoking `sync_completed` (`Ok`) / `sync_failed` (`Err`), so an observer
+/// can start the next revalidation from its terminal callback.
+pub(crate) async fn run_sync(
+    ctx: &SyncContext,
+    observer: &dyn LibrarySyncObserver,
+) -> std::result::Result<LibrarySyncSummary, String> {
     let mut summary = LibrarySyncSummary::default();
     let mut errors: Vec<String> = Vec::new();
     let mut albums_active = true;
@@ -342,8 +349,7 @@ pub(crate) async fn run_sync(ctx: &SyncContext, observer: &dyn LibrarySyncObserv
     // A user switch fails every later phase at its first write anyway —
     // short-circuit instead of burning their fetches.
     if ensure_user_unchanged(ctx).is_err() {
-        observer.sync_failed("session changed during library sync; aborting".into());
-        return;
+        return Err("session changed during library sync; aborting".into());
     }
 
     // The artist walk re-fetches the whole artist list (no delta available —
@@ -371,8 +377,7 @@ pub(crate) async fn run_sync(ctx: &SyncContext, observer: &dyn LibrarySyncObserv
     }
 
     if ensure_user_unchanged(ctx).is_err() {
-        observer.sync_failed("session changed during library sync; aborting".into());
-        return;
+        return Err("session changed during library sync; aborting".into());
     }
 
     match sync_tracks(ctx, observer).await {
@@ -386,14 +391,13 @@ pub(crate) async fn run_sync(ctx: &SyncContext, observer: &dyn LibrarySyncObserv
 
     if errors.len() == 3 {
         tracing::warn!("library sync failed on all phases: {}", errors.join("; "));
-        observer.sync_failed(errors.join("; "));
-        return;
+        return Err(errors.join("; "));
     }
     if !errors.is_empty() {
         tracing::warn!("library sync partial failure: {}", errors.join("; "));
     }
     summary.phase_errors = errors;
-    observer.sync_completed(summary);
+    Ok(summary)
 }
 
 #[derive(Default)]

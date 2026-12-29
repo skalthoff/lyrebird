@@ -823,6 +823,189 @@ async fn revalidation_noop_delta_is_two_cheap_album_requests() {
     drop_core(core).await;
 }
 
+/// Observer that starts a second revalidation from *inside* its terminal
+/// callback, reporting how the first sync ended and whether the core accepted
+/// the restart. Holds the core weakly: the sync task drops its observer on a
+/// runtime thread, where dropping the last `LyrebirdCore` would panic.
+struct RestartingObserver {
+    core: std::sync::Weak<LyrebirdCore>,
+    next: Arc<SharedSyncRecorder>,
+    restarted:
+        tokio::sync::mpsc::UnboundedSender<(std::result::Result<LibrarySyncSummary, String>, bool)>,
+}
+
+impl RestartingObserver {
+    fn restart(&self, outcome: std::result::Result<LibrarySyncSummary, String>) {
+        // The upgraded handle is released before the send that unblocks the
+        // test, so the test's own handle stays the last one standing.
+        let accepted = {
+            let core = self.core.upgrade().expect("core outlives the sync");
+            core.revalidate_library(Box::new(RecordingObserver(Arc::clone(&self.next))))
+        };
+        let _ = self.restarted.send((outcome, accepted));
+    }
+}
+
+impl LibrarySyncObserver for RestartingObserver {
+    fn albums_changed(&self, _: Vec<Album>, _: Vec<String>) {}
+    fn artists_changed(&self, _: Vec<Artist>, _: Vec<String>) {}
+    fn tracks_changed(&self, _: Vec<Track>) {}
+    fn sync_completed(&self, summary: LibrarySyncSummary) {
+        self.restart(Ok(summary));
+    }
+    fn sync_failed(&self, message: String) {
+        self.restart(Err(message));
+    }
+}
+
+/// Run a sync whose terminal callback starts another one, assert the restart
+/// was accepted, and return both outcomes in order.
+async fn revalidate_then_restart_from_callback(
+    core: &Arc<LyrebirdCore>,
+) -> [std::result::Result<LibrarySyncSummary, String>; 2] {
+    let timeout = std::time::Duration::from_secs(30);
+    let (next, mut next_rx) = recorder();
+    let (restarted, mut restarted_rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(core.revalidate_library(Box::new(RestartingObserver {
+        core: Arc::downgrade(core),
+        next,
+        restarted,
+    })));
+    let (first, accepted) = tokio::time::timeout(timeout, restarted_rx.recv())
+        .await
+        .expect("first sync did not terminate within 30s")
+        .expect("observer dropped without a terminal callback");
+    assert!(
+        accepted,
+        "a revalidation started from the terminal callback must not be refused \
+         (first sync ended with {first:?})"
+    );
+    let second = tokio::time::timeout(timeout, next_rx.recv())
+        .await
+        .expect("restarted sync did not terminate within 30s")
+        .expect("observer dropped without a terminal callback");
+    [first, second]
+}
+
+/// Mount a one-album / one-artist / no-track library that answers every
+/// revalidation query, delta or not.
+async fn mount_tiny_library(server: &MockServer, user_id: &str) {
+    let items_path = format!("/Users/{user_id}/Items");
+    Mock::given(method("GET"))
+        .and(path(items_path.as_str()))
+        .and(query_param("IncludeItemTypes", "MusicAlbum"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [album_item_json("a1", "Album One")],
+            "TotalRecordCount": 1
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Artists/AlbumArtists"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [artist_item_json("r1", "Artist One")],
+            "TotalRecordCount": 1
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(items_path.as_str()))
+        .and(query_param("IncludeItemTypes", "Audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [], "TotalRecordCount": 0
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn revalidation_can_restart_from_inside_sync_completed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_auth(&server, "srv-lc-restart-ok", "u-lc-restart-ok").await;
+    mount_tiny_library(&server, "u-lc-restart-ok").await;
+    let core = logged_in_core(tmp.path().to_string_lossy().into_owned(), server.uri()).await;
+
+    let [first, second] = revalidate_then_restart_from_callback(&core).await;
+
+    assert_eq!(first.expect("first sync_completed").albums_changed, 1);
+    let second = second.expect("restarted sync_completed");
+    assert_eq!(
+        second.albums_changed, 0,
+        "the restarted sync must see the rows the first one cached"
+    );
+    assert!(second.phase_errors.is_empty());
+    drop_core(core).await;
+}
+
+#[tokio::test]
+async fn revalidation_can_restart_from_inside_sync_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_auth(&server, "srv-lc-restart-err", "u-lc-restart-err").await;
+    let core = logged_in_core(tmp.path().to_string_lossy().into_owned(), server.uri()).await;
+
+    // Exit path 1: every phase errors (nothing but auth is mounted ⇒ 404s).
+    for outcome in revalidate_then_restart_from_callback(&core).await {
+        let message = outcome.expect_err("all phases 404 ⇒ sync_failed");
+        assert!(message.contains("albums: "), "got: {message}");
+        assert!(message.contains("tracks: "), "got: {message}");
+    }
+
+    // Exit path 2: the signed-in user no longer matches the sync's user.
+    core.inner
+        .lock()
+        .db
+        .set_setting("last_user_id", "someone-else")
+        .unwrap();
+    for outcome in revalidate_then_restart_from_callback(&core).await {
+        let message = outcome.expect_err("user switch ⇒ sync_failed");
+        assert!(message.contains("session changed"), "got: {message}");
+    }
+    drop_core(core).await;
+}
+
+/// A panic mid-sync never reaches the terminal callback, so the in-flight
+/// flag has to be cleared by unwinding instead.
+#[tokio::test]
+async fn revalidation_can_restart_after_a_panic_mid_sync() {
+    struct PanickingObserver;
+    impl LibrarySyncObserver for PanickingObserver {
+        fn albums_changed(&self, _: Vec<Album>, _: Vec<String>) {
+            panic!("deliberate test panic inside the sync");
+        }
+        fn artists_changed(&self, _: Vec<Artist>, _: Vec<String>) {}
+        fn tracks_changed(&self, _: Vec<Track>) {}
+        fn sync_completed(&self, _: LibrarySyncSummary) {}
+        fn sync_failed(&self, _: String) {}
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_auth(&server, "srv-lc-panic", "u-lc-panic").await;
+    mount_tiny_library(&server, "u-lc-panic").await;
+    let core = logged_in_core(tmp.path().to_string_lossy().into_owned(), server.uri()).await;
+
+    assert!(core.revalidate_library(Box::new(PanickingObserver)));
+    // No callback marks the end of a panicked sync, so watch the flag itself.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while core
+            .library_sync_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a panicked sync must release the in-flight flag");
+
+    let (shared, mut rx) = recorder();
+    run_revalidation(&core, &shared, &mut rx)
+        .await
+        .expect("sync after a panicked one completes");
+    drop_core(core).await;
+}
+
 // ---------------------------------------------------------------------------
 // Large-library SQLite tuning (#430)
 // ---------------------------------------------------------------------------
