@@ -1,0 +1,26 @@
+[package]
+name = "lyre-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Decoding, resampling and the gapless playback timeline"
+
+[lints]
+workspace = true
+
+[dependencies]
+lyre-signal.workspace = true
+crossbeam-channel.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+symphonia.workspace = true
+symphonia-adapter-libopus.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+md-5.workspace = true
+tempfile.workspace = true

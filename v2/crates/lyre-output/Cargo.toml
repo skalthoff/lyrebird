@@ -1,0 +1,18 @@
+[package]
+name = "lyre-output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Output devices: Core Audio, the HDB 630 routes and the BTD 700 dongle"
+
+[lints]
+workspace = true
+
+[dependencies]
+lyre-engine.workspace = true
+lyre-signal.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
